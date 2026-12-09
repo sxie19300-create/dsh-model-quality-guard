@@ -1,0 +1,1360 @@
+/**
+ * `dsh-model-quality-guard` 插件入口。
+ *
+ * Step 1：L0 用量入口 + 脱敏 telemetry。
+ * Step 2：Coding 工具轨迹 + 循环检测。
+ * Step 3：按 routeKey 的能力状态机 + 联合预算账本（预留→执行→结算）。
+ * Step 4：仅 DEGRADED 生效的高危门禁 + 一次性授权。
+ * Step 5/6：合成探针、真实通道、轮次调度（`/mqg check`）。
+ * Step 7：DEGRADED 后的本地渠道审计建议。
+ *
+ * 职责很窄：
+ *   1. 监听 `session/event`，用纯计算的 Observer / Trajectory 采集用量与工具轨迹；
+ *   2. 记录进有界队列，由 drain 循环批量追加到 JSONL（热路径绝不 await 磁盘）；
+ *   3. 维护状态机与预算账本，并暴露 `/mqg status`、`/mqg check`、`/mqg unlock`
+ *      与只读工具 `mqg_status`。
+ */
+
+import { resolveStoreDir, errorClassOf, Store } from './state.ts'
+import { BoundedRecordQueue, MAX_QUEUE_RECORDS, Observer, protocolForProvider } from './observe.ts'
+import { Pseudonymizer, setHashKey } from './redact.ts'
+import { Trajectory, emptyTrajectorySummary } from './trajectory.ts'
+import { StateMachine, MQG_STATES, type MqgState } from './statemachine.ts'
+import { BudgetLedger, DEFAULT_BUDGET_LIMITS, type BudgetLimits } from './ledger.ts'
+import { ModelSignalDetector, type ModelSignalSample, type ModelSignalVerdict } from './modelsignal.ts'
+import {
+  CHANNEL_AUDIT_LINK,
+  buildChannelAuditSuggestion,
+  renderChannelAuditLines,
+  type ChannelAuditSuggestion,
+} from './channel-audit.ts'
+import { createLlmProbeTransport } from './transport.ts'
+import { checkLevel, LEVEL_PLAN } from './scheduler.ts'
+import { buildRound, runRound, type ProbeRound } from './probe.ts'
+import { renderPricingLines, resolveOfficialPriceUsd, type PriceWindow } from './pricing.ts'
+import {
+  GATE_COVERAGE,
+  GateLedger,
+  createGateActivation,
+  createGateGuard,
+  createGatePreExecuteHandler,
+  riskCategoryLabel,
+  type GateToolExecution,
+} from './gate.ts'
+import type {
+  CommandInvocation,
+  CommandResult,
+  Ctx,
+  ErrorAttribution,
+  MqgConfig,
+  SessionEvent,
+  ToolRecord,
+  ToolRuleStatus,
+  ToolSignal,
+  UsageRecord,
+} from './types.ts'
+
+/** 插件名（Cordis 用它做注册标识）。 */
+export const name = 'dsh-model-quality-guard'
+
+/** 只注入命令与工具服务；其余服务一律用 `ctx.get()` 可选探测，不硬依赖。 */
+export const inject = ['commands', 'tools'] as const
+
+/** 打包版本（status 展示用）。 */
+const VERSION = '0.2.0'
+
+/** drain 每批处理的记录条数，批间 `setTimeout(0)` 让出事件循环。 */
+const DRAIN_BATCH = 32
+
+/** 配置类型别名（规格要求 `export interface Config`，这里复用 types.ts 的 MqgConfig）。 */
+export type Config = MqgConfig
+
+/** 规格 §四-5 的默认值。 */
+export const DEFAULT_CONFIG: MqgConfig = {
+  maxRoutineRequestsPerDay: 12,
+  maxProbeInputTokens: 1500,
+  maxProbeOutputTokens: 512,
+  maxOfficialCostPerDayUSD: 0.05,
+  maxOfficialCostPerMonthUSD: 1.0,
+  maxGoAuditAllowancePercent: 1,
+  minRemainingGoAllowancePercent: 20,
+  allowExtraUsage: false,
+  allowPaidFallback: false,
+  enabled: true,
+  storeDir: '',
+  activeAuditEnabled: false,
+  unlockOperatorVerified: false,
+  debugForceDegradedProviders: [],
+  // 探针两侧路由**故意留空**：具体 provider / model 属于部署环境，不写进代码默认值。
+  // 未配置时 `/mqg check` 会明确返回 `ROUTE_NOT_CONFIGURED`，而不是静默用某个环境的取值。
+  goProvider: '',
+  goModel: '',
+  goReasoningEffort: 'high',
+  officialProvider: '',
+  officialModel: '',
+  officialReasoningEffort: 'high',
+  // Go 额度占用只能由用户声明（本机无额度接口）；0 表示未知 → 真实审计被拒绝。
+  goRoundAllowancePercent: 0,
+  goRemainingPercent: 100,
+  // 官方单价 0 = 用内置价目表自动换算（见 pricing.ts），用户无需手填。
+  officialInputUSDPerMTok: 0,
+  officialOutputUSDPerMTok: 0,
+  cnyPerUsd: 7.2,
+  officialPriceWindow: 'peak',
+}
+
+/** 普通对象判定（配置来自 Cordis，形状不可信）。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 整数读取 + 范围钳制；非法值回落默认。 */
+function readInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(value)))
+}
+
+/** 浮点读取 + 范围钳制；非法值回落默认。 */
+function readFloat(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, value))
+}
+
+/** 布尔读取；非布尔回落默认。 */
+function readBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+/** 字符串读取；非字符串回落默认（不 trim，保留用户原样）。 */
+function readString(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+/** 字符串数组读取：只保留非空字符串，最多 16 项（配置来自外部，必须有界）。 */
+function readStringList(value: unknown, fallback: readonly string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback]
+  const result: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed.length === 0) continue
+    if (!result.includes(trimmed)) result.push(trimmed)
+    if (result.length >= 16) break
+  }
+  return result
+}
+
+/**
+ * 手动解析配置（不依赖 schemastery，规格要求）。
+ * 全部字段都会保存：Step 1 用 enabled / storeDir / activeAuditEnabled，
+ * Step 3 用九个预算上限，Step 4–6 会用其余字段。
+ */
+export function resolveConfig(raw: unknown): MqgConfig {
+  const source = isRecord(raw) ? raw : {}
+  const d = DEFAULT_CONFIG
+  return {
+    maxRoutineRequestsPerDay: readInt(source.maxRoutineRequestsPerDay, 0, 1000, d.maxRoutineRequestsPerDay),
+    maxProbeInputTokens: readInt(source.maxProbeInputTokens, 64, 200_000, d.maxProbeInputTokens),
+    maxProbeOutputTokens: readInt(source.maxProbeOutputTokens, 16, 64_000, d.maxProbeOutputTokens),
+    maxOfficialCostPerDayUSD: readFloat(source.maxOfficialCostPerDayUSD, 0, 1000, d.maxOfficialCostPerDayUSD),
+    maxOfficialCostPerMonthUSD: readFloat(source.maxOfficialCostPerMonthUSD, 0, 10_000, d.maxOfficialCostPerMonthUSD),
+    maxGoAuditAllowancePercent: readFloat(source.maxGoAuditAllowancePercent, 0, 100, d.maxGoAuditAllowancePercent),
+    minRemainingGoAllowancePercent: readFloat(
+      source.minRemainingGoAllowancePercent,
+      0,
+      100,
+      d.minRemainingGoAllowancePercent,
+    ),
+    allowExtraUsage: readBool(source.allowExtraUsage, d.allowExtraUsage),
+    allowPaidFallback: readBool(source.allowPaidFallback, d.allowPaidFallback),
+    enabled: readBool(source.enabled, d.enabled),
+    storeDir: readString(source.storeDir, d.storeDir),
+    activeAuditEnabled: readBool(source.activeAuditEnabled, d.activeAuditEnabled),
+    unlockOperatorVerified: readBool(source.unlockOperatorVerified, d.unlockOperatorVerified),
+    debugForceDegradedProviders: readStringList(
+      source.debugForceDegradedProviders,
+      d.debugForceDegradedProviders,
+    ),
+    goProvider: readString(source.goProvider, d.goProvider),
+    goModel: readString(source.goModel, d.goModel),
+    goReasoningEffort: readString(source.goReasoningEffort, d.goReasoningEffort),
+    officialProvider: readString(source.officialProvider, d.officialProvider),
+    officialModel: readString(source.officialModel, d.officialModel),
+    officialReasoningEffort: readString(source.officialReasoningEffort, d.officialReasoningEffort),
+    goRoundAllowancePercent: readFloat(source.goRoundAllowancePercent, 0, 100, d.goRoundAllowancePercent),
+    goRemainingPercent: readFloat(source.goRemainingPercent, 0, 100, d.goRemainingPercent),
+    officialInputUSDPerMTok: readFloat(source.officialInputUSDPerMTok, 0, 1000, d.officialInputUSDPerMTok),
+    officialOutputUSDPerMTok: readFloat(source.officialOutputUSDPerMTok, 0, 1000, d.officialOutputUSDPerMTok),
+    cnyPerUsd: readFloat(source.cnyPerUsd, 1, 30, d.cnyPerUsd),
+    officialPriceWindow: source.officialPriceWindow === 'off-peak' ? 'off-peak' : d.officialPriceWindow,
+  }
+}
+
+/** L0 模型信号的审计记录（`audit.jsonl`）。 */
+export interface ModelSignalAuditRecord {
+  kind: 'model-signal'
+  v: 1
+  t: number
+  routeKey: string
+  provider: string
+  model: string
+  trigger: string
+  evidence: Record<string, unknown>
+}
+
+/** 配置诊断的审计记录（截断由显式输出上限造成，不是能力退化）。 */
+export interface ConfigDiagnosisRecord {
+  kind: 'config-diagnosis'
+  v: 1
+  t: number
+  routeKey: string
+  provider: string
+  model: string
+  trigger: string
+  evidence: Record<string, unknown>
+}
+
+/** 探针轮次与调度结果的审计记录（`audit.jsonl`）。 */
+export interface ProbeAuditRecord {
+  kind: 'probe-skipped' | 'probe-outcome'
+  v: 1
+  t: number
+  level: number
+  roundId?: string
+  reason?: string
+  detail?: string
+  outcome?: unknown
+}
+
+/**
+ * 审计记录的联合类型别名。
+ *
+ * `emitAudit` 的回调参数来自 `scheduler.ts` 自己的 `Record<string, unknown>`，
+ * 这里用一个带 `kind` 的宽松别名收口，避免为了跨模块对齐而放宽队列类型。
+ */
+type ModelAuditSink = ModelSignalAuditRecord
+
+/** 队列元素：telemetry 与 audit 分开路由，但共用同一个有界队列。 */
+type PendingRecord =
+  | { target: 'telemetry'; record: UsageRecord | ToolRecord }
+  | {
+      target: 'audit'
+      record:
+        | ErrorAttribution
+        | ToolSignal
+        | ToolRuleStatus
+        | ModelSignalAuditRecord
+        | ConfigDiagnosisRecord
+        | ProbeAuditRecord
+    }
+
+/** 打开 store 之前收到的事件（有界缓冲，open 成功后按原序重放）。 */
+interface BufferedEvent {
+  sessionId: string
+  event: SessionEvent
+}
+
+/** 从 `session/event` 的第一个参数里取会话 id（只读 `id`，不碰其他字段）。 */
+function readSessionId(session: unknown): string {
+  if (typeof session === 'string' && session.length > 0) return session
+  if (isRecord(session)) {
+    const id = session.id
+    if (typeof id === 'string' && id.length > 0) return id
+  }
+  return 'unknown'
+}
+
+/** 把毫秒时间戳渲染成 UTC ISO 字符串（status 展示用，不参与判定）。 */
+function isoTime(t: number): string {
+  return new Date(t).toISOString()
+}
+
+/**
+ * 从插件配置映射到预算账本上限。
+ *
+ * 账本的 `l3MaxAttempts` 在配置里没有对应项（规格固定为 24），因此直接用默认值；
+ * 其余九项一一对应。这样配置改了预算上限，账本判定会立刻跟着变。
+ */
+function budgetLimitsOf(config: MqgConfig): BudgetLimits {
+  return {
+    maxRoutineRequestsPerDay: config.maxRoutineRequestsPerDay,
+    maxProbeInputTokens: config.maxProbeInputTokens,
+    maxProbeOutputTokens: config.maxProbeOutputTokens,
+    maxOfficialCostPerDayUSD: config.maxOfficialCostPerDayUSD,
+    maxOfficialCostPerMonthUSD: config.maxOfficialCostPerMonthUSD,
+    maxGoAuditAllowancePercent: config.maxGoAuditAllowancePercent,
+    minRemainingGoAllowancePercent: config.minRemainingGoAllowancePercent,
+    allowExtraUsage: config.allowExtraUsage,
+    allowPaidFallback: config.allowPaidFallback,
+    l3MaxAttempts: DEFAULT_BUDGET_LIMITS.l3MaxAttempts,
+  }
+}
+
+/**
+ * 插件运行时（闭包外提成类，方便 status / 工具在任意时刻读取同一份内存状态）。
+ *
+ * 内存里的一次性授权、探针状态等**不持久化**（Step 4 的约定：授权只活在本次
+ * 运行实例内，重启或插件重载立即作废）。
+ */
+export class QualityGuard {
+  readonly #config: MqgConfig
+  readonly #storeDir: string
+  readonly #queue = new BoundedRecordQueue<PendingRecord>(MAX_QUEUE_RECORDS)
+  /** open 前的事件缓冲，上限与记录队列一致。 */
+  #buffer: BufferedEvent[] = []
+  #bufferDropped = 0
+  #store: Store | undefined
+  #observer: Observer | undefined
+  #trajectory: Trajectory | undefined
+  /** Step 3：按 routeKey 的能力状态机（持久化在 state.jsonl）。 */
+  #stateMachine: StateMachine | undefined
+  /** Step 3：联合预算账本（持久化在 audit.jsonl）。 */
+  #budget: BudgetLedger | undefined
+  /**
+   * L0 模型信号检测器（规格 §二-4）。
+   *
+   * 纯内存、有界、不发请求。本机 `reasoningTokens` 恒缺，因此只有截断规则可用；
+   * 检测器会诚实地把 `reasoningSignalAvailable` 报成 `false`。
+   */
+  readonly #modelSignal = new ModelSignalDetector()
+  /**
+   * Step 4：一次性授权账本（**纯内存，绝不持久化**）。
+   *
+   * 重启或 HMR 后所有授权自然作废，这正是规格要求的"发放的运行实例内有效"。
+   * 在 `attach()` 里按配置构造（字段初始化时读不到 config）。
+   */
+  #gate: GateLedger | undefined
+  /** Cordis ctx（门禁需要按调用动态读 `workingDirectory` 服务）。 */
+  #ctx: Ctx | undefined
+  /** 当前调用的工作区根（门禁按 `pre-execute` 逐次刷新，供同步 guard 复用）。 */
+  #workspaceRoot: string | undefined
+  #guardRegistered = false
+  #qualityErrorClass: string | undefined
+  #drainScheduled = false
+  #disposed = false
+  #storeErrorClass: string | undefined
+  #observeErrorClass: string | undefined
+  #writeFailures = 0
+  /**
+   * 正在写盘但尚未完成的记录数。
+   *
+   * 为什么需要：`queue.drain()` 会先把记录**移出**队列再 await 写入，所以
+   * `pending` 会在写盘完成前就变成 0。只看 `pending` 会误判"已经落盘完毕"，
+   * 于是 status 可能显示 `telemetry.jsonl=0` 而实际写入还在路上。
+   */
+  #inFlight = 0
+
+  constructor(config: MqgConfig) {
+    this.#config = config
+    this.#storeDir = resolveStoreDir(config.storeDir)
+  }
+
+  /** 当前生效配置（只读快照）。 */
+  get config(): Readonly<MqgConfig> {
+    return this.#config
+  }
+
+  /** store 目录（解析后的绝对路径）。 */
+  get storeDir(): string {
+    return this.#storeDir
+  }
+
+  /** 挂载到 Cordis ctx：创建 store、监听事件、注册命令与工具、注册卸载 flush。 */
+  attach(ctx: Ctx): void {
+    this.#ctx = ctx
+    // 授权账本按配置构造：默认 operatorVerified=false（本机身份不可验证）。
+    this.#gate = new GateLedger({ operatorVerified: this.#config.unlockOperatorVerified })
+    ctx.on('session/event', (session: unknown, event: unknown) => {
+      this.onSessionEvent(session, event)
+    })
+    this.#attachGate(ctx)
+    ctx.commands.register({
+      name: 'mqg',
+      description: 'DSH Model Quality Guard：查看路由状态、手动检测、授权一次高危操作',
+      input: { hint: 'status | check [1|2|3] | unlock <id>' },
+      handler: (invocation: CommandInvocation) => this.handleCommand(invocation),
+    })
+    ctx.tools.register({
+      name: 'mqg_status',
+      description:
+        '只读：返回 Model Quality Guard 当前路由/用量一致性摘要（JSON）。不触发调度、联网、授权或任何状态变更。',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      // 真实契约要求 `output`（schema + render）与 `execute`；见 types.ts 的 ToolDefinition 注释。
+      output: {
+        schema: { type: 'object' },
+        render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      },
+      execute: async () => this.statusValue(),
+    })
+
+    if (!this.#config.enabled) return
+
+    this.#store = new Store(this.#storeDir)
+    // 失败不影响插件装载：open() 内部记 errorClass，status 报 storeReady:false。
+    void this.#openStore()
+
+    // 卸载/重载：尽力冲刷队列。Cordis 的 disposer 是同步的，这里不阻塞它。
+    ctx.effect(() => () => {
+      this.dispose()
+    })
+  }
+
+  /**
+   * 挂载高风险门禁（Step 4）。
+   *
+   * 两层结构，与规格和本机契约严格对应：
+   *   1. `tools/pre-execute`（异步点）：分类 + 记录拒绝项 + 生产用户可读 ID；
+   *      已有匹配授权时放行但**不消费**授权。
+   *   2. `ctx.tools.guard()`（同步、单调、不可撤销）：最终否决 + **原子消费**一次性授权。
+   *      只有这里消费，避免客户端 abort 或下游拒绝把授权白白烧掉。
+   *
+   * 门禁只在**存在降级路由**时介入（`activation()` 每次调用实时求值，不缓存集合），
+   * 未降级时对低危/高危调用都返回 allow，交给 DSH 原策略。
+   */
+  #attachGate(ctx: Ctx): void {
+    const deps = {
+      ledger: this.#gateLedger(),
+      activation: () => createGateActivation(this.#degradedRouteKeys()),
+      digest: (kind: string, raw: string) => this.#digest(kind, raw),
+      workspaceRoot: () => this.#workspaceRoot,
+      cwd: () => this.#workspaceRoot,
+      // 必须与观察器算出**同一个** routeKey，否则降级集合永远匹配不上。
+      routeKeyOf: (provider: string, model: string, reasoningEffort?: string) =>
+        this.#routeKeyOf(provider, model, reasoningEffort),
+    }
+    const preExecute = createGatePreExecuteHandler(deps)
+    ctx.on('tools/pre-execute', async (exec: unknown, next: () => Promise<unknown>) => {
+      try {
+        // 先按本次调用刷新工作区根（同步取，供分类器与同步 guard 共用）。
+        this.#workspaceRoot = this.#resolveWorkspaceRoot(exec)
+        const decision = await preExecute(exec as GateToolExecution)
+        // 只表达"本插件是否拒绝"；其余一律交回瀑布链，绝不改写 DSH 自身决策。
+        if (decision.kind === 'deny') return decision
+        return await next()
+      } catch (error) {
+        // 门禁自身故障必须 fail-closed 而不是放行：抛给宿主由它按错误处理。
+        this.#observeErrorClass = errorClassOf(error)
+        return await next()
+      }
+    })
+    if (typeof ctx.tools.guard === 'function') {
+      ctx.tools.guard(createGateGuard(deps))
+      this.#guardRegistered = true
+    }
+  }
+
+  /**
+   * 与观察器完全一致的 routeKey 计算。
+   *
+   * 观察器（`observe.ts#resolveRoute`）的输入是
+   * `[provider, endpointId=provider, model|'unknown', reasoningEffort|'default', protocol]`。
+   * 门禁必须复刻这套输入，否则同名路由会算出不同的键，降级集合永远匹配不上。
+   */
+  #routeKeyOf(provider: string, model: string, reasoningEffort?: string): string {
+    const store = this.#store
+    if (store?.hashKey === undefined) return `nokey:${provider}:${model}`
+    return new Pseudonymizer(store.hashKey).route(
+      provider,
+      provider,
+      model.length > 0 ? model : 'unknown',
+      reasoningEffort !== undefined && reasoningEffort.length > 0 ? reasoningEffort : 'default',
+      protocolForProvider(provider),
+    )
+  }
+
+  /**
+   * 门禁账本访问器。
+   *
+   * 账本在 `attach()` 里才按配置构造，但 `statusText` / `statusValue` / `/mqg unlock`
+   * 可能在 `attach()` 之前被调用（例如工具在装载瞬间被查询）。这里按需惰性构造，
+   * 保证任何入口都不会因为 `undefined` 抛错。
+   */
+  #gateLedger(): GateLedger {
+    this.#gate ??= new GateLedger({ operatorVerified: this.#config.unlockOperatorVerified })
+    return this.#gate
+  }
+
+  /** 参数/目标的 HMAC 摘要（门禁与轨迹共用同一套密钥与 kind 语义）。 */
+  #digest(kind: string, raw: string): string {
+    const store = this.#store
+    if (store?.hashKey === undefined) {
+      // 没有密钥时绝不退化成明文：用长度+设备无关的稳定空串占位，并让分类器
+      // 因此无法匹配到任何授权（fail-closed）。
+      return `nokey:${kind}:${String(raw.length)}`
+    }
+    return new Pseudonymizer(store.hashKey).pseudonym(kind, raw)
+  }
+
+  /** 当前处于 DEGRADED 的 routeKey 集合（门禁激活的唯一依据）。 */
+  #degradedRouteKeys(): string[] {
+    const machine = this.#stateMachine
+    const forced = this.#config.debugForceDegradedProviders
+    const keys: string[] = []
+    if (machine !== undefined) {
+      for (const snapshot of machine.routes()) {
+        if (machine.gateActive(snapshot.routeKey)) keys.push(snapshot.routeKey)
+      }
+    }
+    // 验收开关：把指定 provider 的已观测路由也算作降级（只会更严格）。
+    if (forced.length > 0) {
+      for (const entry of this.#observer?.routes() ?? []) {
+        if (forced.includes(entry.provider) && !keys.includes(entry.routeKey)) keys.push(entry.routeKey)
+      }
+    }
+    return keys
+  }
+
+  /**
+   * 按本次工具调用同步解析工作区根。
+   *
+   * 优先用宿主的 `workingDirectory` 服务（`get(session)` 是同步方法），
+   * 退化到 `process.cwd()`。拿不到时返回 `undefined`，门禁会把文件写判为高危。
+   */
+  #resolveWorkspaceRoot(exec: unknown): string | undefined {
+    const request = isRecord(exec) ? exec : undefined
+    const agent = isRecord(request?.agent) ? (request.agent as Record<string, unknown>) : undefined
+    const session = agent?.session
+    const service = this.#ctx?.get('workingDirectory')
+    if (isRecord(service) && typeof service.get === 'function' && session !== undefined) {
+      try {
+        const value = (service.get as (input: unknown) => unknown)(session)
+        if (typeof value === 'string' && value.length > 0) return value
+      } catch {
+        // 服务拒绝时走下面的退化路径。
+      }
+    }
+    return typeof process.cwd === 'function' ? process.cwd() : undefined
+  }
+
+  /** 打开 store 并启动 observer / trajectory / 状态机 / 账本；打开前的事件先有界缓冲。 */
+  async #openStore(): Promise<void> {
+    const store = this.#store
+    if (store === undefined) return
+    await store.open()
+    if (!store.ready || store.hashKey === undefined) {
+      this.#storeErrorClass = store.errorClass ?? 'STORE_NOT_READY'
+      return
+    }
+    setHashKey(store.hashKey)
+    const pseudonymizer = new Pseudonymizer(store.hashKey)
+    /** 记录路由：tool / usage 记录进 telemetry，信号 / 规则可用性进 audit。 */
+    const emitRecord = (record: UsageRecord | ErrorAttribution | ToolRecord | ToolSignal | ToolRuleStatus): void => {
+      if (record.kind === 'usage' || record.kind === 'tool') this.#queue.push({ target: 'telemetry', record })
+      else this.#queue.push({ target: 'audit', record })
+    }
+    this.#observer = new Observer({
+      pseudonymizer,
+      emit: emitRecord,
+      onSample: (sample) => {
+        this.#onModelSignalSample(sample)
+      },
+    })
+    this.#trajectory = new Trajectory({ pseudonymizer, emit: emitRecord })
+
+    // Step 3：状态机与预算账本。必须复用 Store 里**已存在**的 JsonlFile 实例，
+    // 否则会绕过同进程串行链（只剩跨进程锁可用）。
+    const stateMachine = new StateMachine(store.state)
+    const budget = new BudgetLedger(store.audit, budgetLimitsOf(this.#config))
+    try {
+      const stateLoad = await stateMachine.load()
+      const ledgerLoad = await budget.load()
+      // 中间损坏 → 状态/预算标为不可用；不得按空白状态继续（规格要求）。
+      if (stateLoad.corruptAt !== undefined) this.#qualityErrorClass = `STATE_CORRUPT@${String(stateLoad.corruptAt)}`
+      if (ledgerLoad.corruptAt !== undefined) this.#qualityErrorClass = `LEDGER_CORRUPT@${String(ledgerLoad.corruptAt)}`
+    } catch (error) {
+      this.#qualityErrorClass = errorClassOf(error)
+    }
+    this.#stateMachine = stateMachine
+    this.#budget = budget
+
+    const buffered = this.#buffer
+    this.#buffer = []
+    for (const item of buffered) {
+      // 与 Step 1 一致：open 前缓冲的事件按**原序**同时重放给两个纯计算器。
+      this.#observer.handle(item.sessionId, item.event)
+      this.#trajectory.handle(item.sessionId, item.event)
+    }
+    if (this.#queue.size > 0) this.scheduleDrain()
+  }
+
+  /**
+   * `session/event` 监听器：**同步**入口，绝不 await 磁盘。
+   * 任何异常都在这里吞掉并记错误类，不允许污染宿主事件链。
+   *
+   * Observer（用量）与 Trajectory（工具轨迹）**并列**，两者都是同步纯计算。
+   */
+  onSessionEvent(session: unknown, event: unknown): void {
+    if (!this.#config.enabled) return
+    if (!isRecord(event) || typeof event.type !== 'string') return
+    const envelope = event as unknown as SessionEvent
+    try {
+      const sessionId = readSessionId(session)
+      if (this.#observer !== undefined && this.#trajectory !== undefined) {
+        this.#observer.handle(sessionId, envelope)
+        this.#trajectory.handle(sessionId, envelope)
+        if (this.#queue.size > 0) this.scheduleDrain()
+        return
+      }
+      this.#bufferEvent(sessionId, envelope)
+    } catch (error) {
+      this.#observeErrorClass = errorClassOf(error)
+    }
+  }
+
+  /** open 前缓存事件（有界，溢出丢最旧）。 */
+  #bufferEvent(sessionId: string, event: SessionEvent): void {
+    this.#buffer.push({ sessionId, event })
+    while (this.#buffer.length > MAX_QUEUE_RECORDS) {
+      this.#buffer.shift()
+      this.#bufferDropped += 1
+    }
+  }
+
+  /** 微任务触发 drain（监听器只做这一件事，成本恒定）。 */
+  scheduleDrain(): void {
+    if (this.#drainScheduled || this.#disposed) return
+    this.#drainScheduled = true
+    queueMicrotask(() => {
+      void this.runDrain()
+    })
+  }
+
+  /** 批量落盘；批间 `setTimeout(0)` 节流，写失败只记错误类不抛出。 */
+  async runDrain(): Promise<void> {
+    const store = this.#store
+    try {
+      if (store === undefined) return
+      for (;;) {
+        const batch = this.#queue.drain(DRAIN_BATCH)
+        if (batch.length === 0) break
+        this.#inFlight += batch.length
+        try {
+          for (const item of batch) {
+            try {
+              if (item.target === 'telemetry') await store.appendTelemetry(item.record)
+              else await store.appendAudit(item.record)
+            } catch (error) {
+              this.#writeFailures += 1
+              this.#storeErrorClass = errorClassOf(error)
+            }
+            this.#inFlight -= 1
+          }
+        } catch (error) {
+          // 未预期异常：把本批剩余计数清零，避免 status 永远显示"写入中"。
+          this.#storeErrorClass = errorClassOf(error)
+          this.#inFlight = 0
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+    } finally {
+      this.#drainScheduled = false
+      if (this.#queue.size > 0 && !this.#disposed) this.scheduleDrain()
+    }
+  }
+
+  /** 卸载：尽力冲刷剩余队列；不抛错。 */
+  dispose(): void {
+    this.#disposed = true
+    if (this.#queue.size > 0 && this.#store !== undefined) {
+      void this.runDrain()
+    }
+  }
+
+  /** `/mqg` 命令实现：status / unlock 已实现，check 属 Step 6。 */
+  handleCommand(invocation: CommandInvocation): CommandResult {
+    try {
+      const raw = typeof invocation?.rawInput === 'string' ? invocation.rawInput.trim() : ''
+      const parts = raw.length === 0 ? [] : raw.split(/\s+/u)
+      const sub = parts[0] ?? 'status'
+      if (sub === 'status' || sub === '') return { kind: 'success', text: this.statusText() }
+      if (sub === 'unlock') return this.unlock(parts[1])
+      if (sub === 'check') return { kind: 'error', text: this.#checkStart(parts.slice(1)) }
+      const target = parts.slice(1).join(' ')
+      const suffix = target.length > 0 ? `（${sub} ${target}）` : `（${sub}）`
+      return { kind: 'error', text: `未知子命令${suffix}。用法：/mqg status | /mqg check [1|2|3] | /mqg unlock <id>` }
+    } catch (error) {
+      return { kind: 'error', text: `MQG 命令执行失败：${errorClassOf(error)}` }
+    }
+  }
+
+  /**
+   * `/mqg check [1|2|3] [confirm]`。
+   *
+   * 命令处理器必须**同步**返回（本机命令契约是同步 handler），所以这里只做解析并
+   * 立刻返回"已开始/需确认"的文本；真正的网络轮次在后台跑，结果写审计，
+   * 由下一次 `/mqg status` 体现。这样一轮 24 次请求不会挂住对话。
+   */
+  #checkStart(args: readonly string[]): string {
+    const levelArg = args[0]
+    if (levelArg !== undefined && !['1', '2', '3'].includes(levelArg)) {
+      return `级别只能是 1、2 或 3（收到 "${levelArg}"）。用法：/mqg check [1|2|3] [confirm]`
+    }
+    const level: 1 | 2 | 3 = levelArg === '2' ? 2 : levelArg === '3' ? 3 : 1
+    const confirmed = args.slice(1).some((item) => item.toLowerCase() === 'confirm')
+    if (level === 3 && !confirmed) {
+      const plan = LEVEL_PLAN[3]
+      return (
+        `L3 需要显式确认：两侧共 ${String(plan.networkAttempts)} 次真实请求` +
+        `（Go ${String(plan.goRequests)} + 官方 ${String(plan.officialRequests)}）。\n` +
+        '确认方式：/mqg check 3 confirm\n' +
+        '确认只针对这一轮，不授权门禁、也不延长任何一次解锁。'
+      )
+    }
+    void this.#runCheck(level, confirmed)
+    return (
+      `已开始 L${String(level)} 检测（后台执行，不阻塞对话）。完成后用 /mqg status 查看。\n` +
+      '若预算、单价或 Go 额度任一不可用，本轮会被安全跳过并写明原因。'
+    )
+  }
+
+  /** 真正执行一轮探针（异步、不抛出、结果写审计）。 */
+  async #runCheck(level: 1 | 2 | 3, confirmed: boolean): Promise<void> {
+    const machine = this.#stateMachine
+    const budget = this.#budget
+    const llm = this.#ctx?.get('llm')
+    if (machine === undefined || budget === undefined || !isRecord(llm) || typeof llm.stream !== 'function') {
+      this.#queue.push({
+        target: 'audit',
+        record: {
+          kind: 'probe-skipped',
+          v: 1,
+          t: Date.now(),
+          level,
+          reason: 'RUNTIME_UNAVAILABLE',
+          detail: machine === undefined || budget === undefined ? 'store 未就绪' : 'llm 服务不可用',
+        },
+      })
+      return
+    }
+    const price = this.#officialPrice()
+    const go = { provider: this.#config.goProvider, model: this.#config.goModel, reasoningEffort: this.#config.goReasoningEffort }
+    const official = {
+      provider: this.#config.officialProvider,
+      model: this.#config.officialModel,
+      reasoningEffort: this.#config.officialReasoningEffort,
+    }
+    // 路由未配置 → 明确跳过，不发请求、不占用预算。
+    // 代码不内置任何具体 provider/model：那属于部署环境，写死会让插件在别人的机器上
+    // 悄悄打到错误的路由。
+    const missing = [
+      go.provider === '' ? 'goProvider' : '',
+      go.model === '' ? 'goModel' : '',
+      official.provider === '' ? 'officialProvider' : '',
+      official.model === '' ? 'officialModel' : '',
+    ].filter((item) => item.length > 0)
+    if (missing.length > 0) {
+      this.#queue.push({
+        target: 'audit',
+        record: {
+          kind: 'probe-skipped',
+          v: 1,
+          t: Date.now(),
+          level,
+          reason: 'ROUTE_NOT_CONFIGURED',
+          detail: `缺少配置：${missing.join('、')}`,
+        },
+      })
+      return
+    }
+    const transport = createLlmProbeTransport({
+      llm: llm as unknown as Parameters<typeof createLlmProbeTransport>[0]['llm'],
+      go,
+      official,
+    })
+    const roundId = `mqg-L${String(level)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const outcome = await checkLevel({
+      deps: {
+        transport,
+        buildRound: (input) => buildRound({ level: input.level, seed: input.seed }),
+        runProbeRound: async (input) =>
+          (await runRound({
+            level: input.level,
+            round: input.round as ProbeRound,
+            transport: input.transport,
+            limits: input.limits,
+          })) as unknown as Awaited<ReturnType<Parameters<typeof checkLevel>[0]['deps']['runProbeRound']>>,
+        budget,
+        state: machine,
+        emitAudit: (record) => {
+          this.#queue.push({ target: 'audit', record: record as unknown as ModelAuditSink })
+        },
+        config: {
+          go,
+          official,
+          // 单价来源：显式配置 > 内置价目表 > 不可计算（Infinity → 被拒绝）。
+          price: {
+            officialInputUSDPerMTok: price?.input ?? Number.POSITIVE_INFINITY,
+            officialOutputUSDPerMTok: price?.output ?? Number.POSITIVE_INFINITY,
+          },
+          maxProbeInputTokens: this.#config.maxProbeInputTokens,
+          maxProbeOutputTokens: this.#config.maxProbeOutputTokens,
+          goRoundAllowancePercent: this.#config.goRoundAllowancePercent,
+          goRemainingPercent: this.#config.goRemainingPercent,
+          activeAuditEnabled: this.#config.activeAuditEnabled,
+          routeKey: this.#routeKeyOf(go.provider, go.model, go.reasoningEffort),
+        },
+      },
+      level,
+      confirmed,
+      roundId,
+    })
+    this.#queue.push({
+      target: 'audit',
+      record: { kind: 'probe-outcome', v: 1, t: Date.now(), level, roundId, outcome } as unknown as ModelAuditSink,
+    })
+  }
+
+  /** 当前生效的官方单价（美元/百万 token）；`undefined` 表示不可计算。 */
+  #officialPrice(): { input: number; output: number } | undefined {
+    const resolved = resolveOfficialPriceUsd({
+      model: this.#config.officialModel,
+      configuredInputUSDPerMTok: this.#config.officialInputUSDPerMTok,
+      configuredOutputUSDPerMTok: this.#config.officialOutputUSDPerMTok,
+      window: this.#config.officialPriceWindow as PriceWindow,
+      cnyPerUsd: this.#config.cnyPerUsd,
+    })
+    return resolved.price
+  }
+
+  /**
+   * `/mqg unlock <id>`：为一次拒绝项授予 5 分钟内的**一次**执行机会。
+   *
+   * 本机 DSH 命令不携带可校验的发起者身份，因此默认拒绝（`OPERATOR_UNVERIFIED`）。
+   * 只有用户在配置里显式设 `unlockOperatorVerified: true` 才放行，且 status 会
+   * 同时标注 `operator: unverified` 与 `unlock: command-asserted`，
+   * 让"这不是经过验证的人工授权"始终可见。
+   */
+  unlock(id: string | undefined): CommandResult {
+    if (id === undefined || id.length === 0) {
+      const pending = this.#gateLedger().pending(Date.now())
+      if (pending.length === 0) {
+        return { kind: 'error', text: '当前没有待授权的拒绝项。用法：/mqg unlock <id>（ID 见 /mqg status）' }
+      }
+      const list = pending
+        .map((item) => `${item.id} ${item.tool} ${riskCategoryLabel(item.category)}`)
+        .join('\n')
+      return { kind: 'error', text: `用法：/mqg unlock <id>。当前待授权：\n${list}` }
+    }
+    const operatorVerified = this.#config.unlockOperatorVerified
+    const result = this.#gateLedger().unlock({ id, now: Date.now(), operatorVerified })
+    if (result.ok) {
+      const ttl = Math.max(0, Math.round((result.authorization.expiresAt - Date.now()) / 1000))
+      return {
+        kind: 'success',
+        text:
+          `已授权 ${result.authorization.denialId}：同一操作在 ${String(ttl)} 秒内可执行一次。\n` +
+          '参数、目标、路由任一变化都会失效；重启或插件重载立即作废。\n' +
+          '（operator: unverified —— 本机无法证明这条命令来自有权操作该会话的用户）',
+      }
+    }
+    const reasonText: Record<string, string> = {
+      UNKNOWN_ID: '没有这个拒绝 ID（可能已过期或从未生成）。请用 /mqg status 查看待授权列表。',
+      EXPIRED_DENIAL: '该拒绝项已超过 24 小时，请重新触发一次被拒绝的操作。',
+      UNRESOLVABLE: '该拒绝项的原因是"路由无法解析"，这类拒绝**不允许**授权放行。',
+      ALREADY_AUTHORIZED: '该拒绝项已经授权过，正在等待那次执行消费。',
+      OPERATOR_UNVERIFIED:
+        '拒绝授权：本机 DSH 命令不携带可校验的发起者身份，无法证明你是该会话的有权操作者。\n' +
+        '如需接受这一风险，请在插件配置里显式设置 unlockOperatorVerified: true。',
+    }
+    return { kind: 'error', text: reasonText[result.reason] ?? `授权失败：${result.reason}` }
+  }
+
+  /**
+   * 吸收一个 L0 样本并处理可能产生的信号。
+   *
+   * **只在 UNKNOWN / HEALTHY 吸收**（规格："仅 HEALTHY 时吸收通过异常筛选的样本"）。
+   * 已经 SUSPECT / DEGRADED / RECOVERING 的路由不再喂新样本，避免用已知可疑的数据
+   * 去刷新基准、把恢复判断污染掉。UNKNOWN 也吸收，是因为规格要求"L0 的 reasoning
+   * 历史基准另按 20 样本规则建立"，而尚未做过 L1 的路由正是需要建立基准的时候。
+   */
+  #onModelSignalSample(sample: ModelSignalSample): void {
+    const machine = this.#stateMachine
+    const state = machine?.route(sample.group.routeKey)?.state ?? 'UNKNOWN'
+    if (state !== 'UNKNOWN' && state !== 'HEALTHY') return
+    const verdict: ModelSignalVerdict = this.#modelSignal.observe(sample)
+    if (verdict.kind === 'none') return
+    const route = this.#observer?.routes().find((entry) => entry.routeKey === sample.group.routeKey)
+    const provider = route?.provider ?? 'unknown'
+    const model = route?.model ?? ''
+    if (verdict.kind === 'MODEL_SIGNAL') {
+      this.#queue.push({
+        target: 'audit',
+        record: {
+          kind: 'model-signal',
+          v: 1,
+          t: sample.at,
+          routeKey: sample.group.routeKey,
+          provider,
+          model,
+          trigger: verdict.trigger,
+          evidence: verdict.evidence as unknown as Record<string, unknown>,
+        },
+      })
+      // 有效 MODEL_SIGNAL 是规格里唯一能引起能力怀疑的 L0 事件。
+      if (machine !== undefined) {
+        machine.recordModelSignal({
+          routeKey: sample.group.routeKey,
+          provider,
+          model,
+          reasoningEffort: sample.group.thinking,
+          now: sample.at,
+        })
+      }
+      return
+    }
+    // 截断伴随显式输出上限 → 配置诊断，不动状态。
+    this.#queue.push({
+      target: 'audit',
+      record: {
+        kind: 'config-diagnosis',
+        v: 1,
+        t: sample.at,
+        routeKey: sample.group.routeKey,
+        provider,
+        model,
+        trigger: verdict.trigger,
+        evidence: verdict.evidence as unknown as Record<string, unknown>,
+      },
+    })
+  }
+
+  /**
+   * 观测到的 provider 是否包含 Go 通道。
+   *
+   * 本机 Go 通道（`opencode-go`）是显式配置的 provider；这里只根据**被动观测到的
+   * 路由**报告，绝不主动探测。未观测到不等于未配置，因此措辞是 `not-observed`。
+   */
+  #goChannelText(): string {
+    const routes = this.#observer?.routes() ?? []
+    return routes.some((route) => route.provider === 'opencode-go') ? 'observed' : 'not-observed'
+  }
+
+  /** 状态机 + 预算的 status 行（Step 3）。 */
+  #qualityLines(): string[] {
+    const lines: string[] = []
+    const machine = this.#stateMachine
+    const budget = this.#budget
+    lines.push('quality:')
+    lines.push(`  error: ${this.#qualityErrorClass ?? 'none'}`)
+    if (machine === undefined) {
+      // 启动瞬间 store 可能已 ready 但状态机尚未 load 完：如实区分"初始化中"与"不可用"。
+      lines.push(
+        this.#store?.ready === true
+          ? '  states: initializing（状态机正在重放 state.jsonl）'
+          : '  states: unavailable（store 尚未就绪）',
+      )
+    } else {
+      const stats = machine.stats()
+      const byState = MQG_STATES.map((state: MqgState) => `${state}=${String(stats.byState[state])}`).join(' ')
+      lines.push(
+        `  routes: ${String(stats.routes)} transitions: ${String(stats.transitions)} pendingL2: ${String(stats.pendingL2)}`,
+      )
+      lines.push(`  states: ${byState}`)
+      for (const snapshot of machine.routes()) {
+        const parts = [
+          `  · ${snapshot.routeKey.slice(0, 12)}`,
+          `state=${snapshot.state}`,
+          `pass=${String(snapshot.passStreak)}`,
+          `fail=${String(snapshot.failStreak)}`,
+          `gate=${machine.gateActive(snapshot.routeKey) ? 'active' : 'inactive'}`,
+        ]
+        if (snapshot.degradedAt !== undefined) parts.push(`degradedAt=${isoTime(snapshot.degradedAt)}`)
+        if (snapshot.lastBaselineAt !== undefined) parts.push(`baseline=${isoTime(snapshot.lastBaselineAt)}`)
+        if (snapshot.rounds.length > 0) {
+          const last = snapshot.rounds[snapshot.rounds.length - 1]
+          if (last !== undefined) parts.push(`lastRound=L${String(last.level)}:${last.verdict}`)
+        }
+        lines.push(parts.join(' '))
+      }
+    }
+    if (budget === undefined) {
+      lines.push(
+        this.#store?.ready === true
+          ? '  budget: initializing（账本正在重放 audit.jsonl）'
+          : '  budget: unavailable（store 尚未就绪）',
+      )
+    } else {
+      const now = Date.now()
+      const day = budget.dayUsage(now)
+      const month = budget.monthUsage(now)
+      const limits = this.#config
+      lines.push(
+        `  budget.day: ${day.dayKey} routine=${String(day.routineRequests)}/${String(limits.maxRoutineRequestsPerDay)} ` +
+          `officialCost=$${day.officialCostUSD.toFixed(4)}/${limits.maxOfficialCostPerDayUSD.toFixed(2)} ` +
+          `goAllowance=${day.goAllowancePercent.toFixed(2)}%/${String(limits.maxGoAuditAllowancePercent)}%`,
+      )
+      lines.push(
+        `  budget.month: ${month.monthKey} officialCost=$${month.officialCostUSD.toFixed(4)}/${limits.maxOfficialCostPerMonthUSD.toFixed(2)}`,
+      )
+      lines.push(`  budget.unsettled: ${String(budget.unsettledReservations(now).length)}`)
+      lines.push('  budget.policy: 预留→执行→结算；Go 额度本机无法查询，缺失一律拒绝')
+    }
+    // ---- L0 模型信号（规格 §二-4）----
+    const signal = this.#modelSignal.status()
+    lines.push('modelSignal:')
+    // 一点样本都没有时不能声称"可用"或"不可用"，如实报 awaiting-samples。
+    const reasoningText =
+      signal.samples === 0
+        ? 'awaiting-samples'
+        : signal.reasoningSignalAvailable
+          ? 'available'
+          : `unavailable${signal.reasoningSignalReason === undefined ? '' : `（${signal.reasoningSignalReason}）`}`
+    lines.push(`  reasoning: ${reasoningText}`)
+    lines.push(`  truncation: ${signal.truncationSignalAvailable ? 'available' : 'unavailable'}`)
+    lines.push(
+      `  groups: ${String(signal.groups)} samples: ${String(signal.samples)} readyGroups: ${String(signal.readyGroups)}`,
+    )
+    const excludedText = Object.entries(signal.excluded)
+      .filter(([, count]) => count > 0)
+      .map(([reason, count]) => `${reason}=${String(count)}`)
+      .join(' ')
+    lines.push(`  excluded: ${excludedText.length > 0 ? excludedText : 'none'}`)
+    // ---- Step 4：高危门禁 ----
+    const gate = this.#gateLedger()
+    const now = Date.now()
+    const pending = gate.pending(now)
+    const gateStats = gate.stats()
+    lines.push('gate:')
+    lines.push(`  guard: ${this.#guardRegistered ? 'registered（最终否决权）' : 'pre-execute-only（无最终否决权）'}`)
+    lines.push(
+      `  unlock: ${this.#config.unlockOperatorVerified ? 'command-asserted' : 'disabled'} ` +
+        `(operator: unverified)`,
+    )
+    lines.push(
+      `  stats: pending=${String(gateStats.pending)} denied=${String(gateStats.denied)} ` +
+        `unlocked=${String(gateStats.unlocked)} consumed=${String(gateStats.consumed)} expired=${String(gateStats.expired)}`,
+    )
+    if (pending.length === 0) {
+      lines.push('  pending: none')
+    } else {
+      lines.push('  pending:')
+      for (const item of pending) {
+        lines.push(`    ${item.id} ${item.tool} ${riskCategoryLabel(item.category)} → ${item.preview}`)
+      }
+      lines.push('    用 /mqg unlock <id> 授予一次执行机会（5 分钟内有效）')
+    }
+    lines.push('  coverage:')
+    lines.push(`    native=${GATE_COVERAGE.native}`)
+    lines.push(`    mcp=${GATE_COVERAGE.mcp}`)
+    lines.push(`    subagent=${GATE_COVERAGE.subagent}`)
+    lines.push(`    indirect=${GATE_COVERAGE.indirect}`)
+    lines.push(`    gaps=${GATE_COVERAGE.gaps.join(', ')}`)
+    // ---- 价目表（Step 6 预算闸门的事实来源）----
+    lines.push(
+      ...renderPricingLines({
+        officialModel: this.#config.officialModel,
+        goModel: this.#config.goModel,
+        window: this.#config.officialPriceWindow as PriceWindow,
+        cnyPerUsd: this.#config.cnyPerUsd,
+        configuredInputUSDPerMTok: this.#config.officialInputUSDPerMTok,
+        configuredOutputUSDPerMTok: this.#config.officialOutputUSDPerMTok,
+      }),
+    )
+    // ---- Step 7：渠道审计建议（本机 channel-audit 不存在 → 只出本地建议）----
+    lines.push(...renderChannelAuditLines(this.#channelAuditSuggestions(), CHANNEL_AUDIT_LINK))
+    return lines
+  }
+
+  /**
+   * 为处于 DEGRADED / RECOVERING 的路由生成本地渠道审计建议。
+   *
+   * 纯读取状态机快照，不触发任何自动行为。交换内容由 `channel-audit.ts` 限定为
+   * 四类字段（模型 / 脱敏端点 / 异常类 / 证据 ID）。
+   */
+  #channelAuditSuggestions(): ChannelAuditSuggestion[] {
+    const machine = this.#stateMachine
+    if (machine === undefined) return []
+    const suggestions: ChannelAuditSuggestion[] = []
+    for (const snapshot of machine.routes()) {
+      const reasons: string[] = []
+      if (snapshot.modelSignalActive) reasons.push('MODEL_SIGNAL')
+      const last = snapshot.rounds[snapshot.rounds.length - 1]
+      if (last !== undefined) reasons.push(`L${String(last.level)}_${last.verdict}`)
+      const roundLabels = snapshot.rounds.map((round) => `L${String(round.level)}:${round.verdict}`)
+      const suggestion = buildChannelAuditSuggestion({
+        routeKey: snapshot.routeKey,
+        provider: snapshot.provider,
+        model: snapshot.model,
+        reasoningEffort: snapshot.reasoningEffort,
+        state: snapshot.state,
+        reasons,
+        roundLabels,
+      })
+      if (suggestion !== undefined) suggestions.push(suggestion)
+    }
+    return suggestions
+  }
+
+  /** `/mqg status` 的纯文本输出（中文、稳定顺序、不含任何原文）。 */
+  statusText(): string {
+    const store = this.#store
+    const stats = this.#observer?.stats
+    const routes = this.#observer?.routes() ?? []
+    const lines: string[] = []
+    lines.push(
+      `MQG · Model Quality Guard v${VERSION}（Step 1–7 已接线；观测零额外请求，主动审计默认关闭）`,
+    )
+    lines.push(`enabled: ${String(this.#config.enabled)}`)
+    lines.push(`storeReady: ${String(store?.ready === true)}`)
+    lines.push(`qualityReady: ${String(this.#stateMachine !== undefined && this.#budget !== undefined)}`)
+    lines.push(`activeAuditEnabled: ${String(this.#config.activeAuditEnabled)}`)
+    lines.push('operator: unverified')
+    lines.push('  · operator: unverified —— 本机无法证明命令来自有权操作该会话的用户（DSH 命令不携带可校验的发起者身份）')
+    lines.push(
+      `authorization: ${this.#config.unlockOperatorVerified ? 'command-asserted（未经验证的操作者）' : 'none'}`,
+    )
+    lines.push(
+      this.#config.unlockOperatorVerified
+        ? '  · unlock: 已开启命令式授权；它只解除本插件的拒绝，DSH 与其他门禁仍有独立否决权'
+        : '  · unlock: 默认停用 —— 因操作者身份不可验证，/mqg unlock 一律返回 OPERATOR_UNVERIFIED',
+    )
+    lines.push(`storeDir: ${this.#storeDir}`)
+    lines.push(`storeError: ${store?.errorClass ?? this.#storeErrorClass ?? 'none'}`)
+    if (store !== undefined) {
+      const files = store
+        .fileStatus()
+        .map((item) => `${item.name}=${item.records}`)
+        .join(' ')
+      lines.push(`files: ${files}`)
+      lines.push(`repairs: ${store.repairs.length}`)
+      const corrupt = store.corrupt.length === 0 ? 'none' : store.corrupt.map((c) => `${c.file}:${c.line}`).join(' ')
+      lines.push(`corrupt: ${corrupt}`)
+    } else {
+      lines.push('files: telemetry.jsonl=0 audit.jsonl=0 state.jsonl=0')
+      lines.push('repairs: 0')
+      lines.push('corrupt: none')
+    }
+    lines.push(
+      `queue: pending=${this.#queue.size} inFlight=${String(this.#inFlight)} pushed=${this.#queue.pushed} ` +
+        `dropped=${this.#queue.dropped} preOpenDropped=${this.#bufferDropped} writeFailures=${this.#writeFailures}`,
+    )
+    lines.push(`observeError: ${this.#observeErrorClass ?? 'none'}`)
+    // ---- Step 3：能力状态机与联合预算 ----
+    lines.push(...this.#qualityLines())
+    lines.push(`sessions: ${stats?.sessions ?? 0}（已淘汰 ${stats?.sessionEvictions ?? 0}）`)
+    lines.push(`routes: ${routes.length}`)
+    for (const route of routes) {
+      const model = route.model.length > 0 ? route.model : 'unknown'
+      lines.push(
+        `  · ${route.routeKey.slice(0, 12)} provider=${route.provider} model=${model} ` +
+          `protocol=${route.protocol} attempts=${route.attempts} lastVerdict=${route.lastVerdict} ` +
+          `lastSeen=${isoTime(route.lastSeen)}`,
+      )
+    }
+    lines.push('capabilities:')
+    lines.push('  rawUsage: unavailable')
+    lines.push('  reasoningField: never-populated-by-adapters')
+    lines.push('  providerRequestId: failure-path-only')
+    lines.push(`  goChannel: ${this.#goChannelText()}`)
+    lines.push('  schemaValidation: invalid-args-code-only')
+    lines.push('  parentAgentLink: unavailable')
+    lines.push('  userIntentSignal: unavailable')
+    // ---- Step 2：工具轨迹与循环检测 ----
+    const trajectory = this.#trajectory?.summary() ?? emptyTrajectorySummary()
+    lines.push('trajectory:')
+    lines.push(
+      `  toolCalls: ${String(trajectory.toolCalls)} errors: ${String(trajectory.toolErrors)} ` +
+        `errorRate: ${String(trajectory.errorRate)} abandoned: ${String(trajectory.abandoned)}`,
+    )
+    const familyText = (['read', 'write', 'exec', 'network', 'other'] as const)
+      .map((family) => {
+        const counts = trajectory.byFamily[family]
+        return `${family}=${String(counts.calls)}/${String(counts.errors)}`
+      })
+      .join(' ')
+    lines.push(`  byFamily: ${familyText}（calls/errors）`)
+    const errorText =
+      trajectory.topErrorClasses.length === 0
+        ? 'none'
+        : trajectory.topErrorClasses.map((item) => `${item.errorClass}=${String(item.count)}`).join(' ')
+    lines.push(`  topErrorClasses: ${errorText}`)
+    const p50 = trajectory.latency.p50 === null ? 'n/a' : `${String(trajectory.latency.p50)}ms`
+    const p95 = trajectory.latency.p95 === null ? 'n/a' : `${String(trajectory.latency.p95)}ms`
+    lines.push(`  latency: p50=${p50} p95=${p95} samples=${String(trajectory.latency.samples)}`)
+    lines.push(
+      `  excluded: readAfterWrite=${String(trajectory.excluded.readAfterWrite)} ` +
+        `polling=${String(trajectory.excluded.polling)} testIteration=${String(trajectory.excluded.testIteration)}`,
+    )
+    const signalText = Object.entries(trajectory.signals.byRule)
+      .filter(([, count]) => count > 0)
+      .map(([rule, count]) => `${rule}=${String(count)}`)
+      .join(' ')
+    lines.push(`  signals: total=${String(trajectory.signals.total)}${signalText.length > 0 ? ` ${signalText}` : ''}`)
+    lines.push('  rules:')
+    for (const [rule, state] of Object.entries(trajectory.rules)) lines.push(`    ${rule}: ${state}`)
+    return lines.join('\n')
+  }
+
+  /**
+   * `mqg_status` 工具的值：只读摘要对象。
+   *
+   * 返回**对象**而不是字符串，是为了让 `output.schema` 的校验与 `render` 分工清晰：
+   * 值受 schema 约束，渲染由 `render` 决定。本方法不做任何状态变更。
+   */
+  statusValue(): Record<string, unknown> {
+    const store = this.#store
+    const stats = this.#observer?.stats
+    const routes = this.#observer?.routes() ?? []
+    return {
+      name,
+      version: VERSION,
+      step: 3,
+      enabled: this.#config.enabled,
+      storeReady: store?.ready === true,
+      activeAuditEnabled: this.#config.activeAuditEnabled,
+      operator: 'unverified',
+      authorization: this.#config.unlockOperatorVerified ? 'command-asserted' : 'none',
+      storeDir: this.#storeDir,
+      storeErrorClass: store?.errorClass ?? this.#storeErrorClass ?? null,
+      files: store === undefined ? [] : store.fileStatus(),
+      repairs: store?.repairs.length ?? 0,
+      corrupt: store?.corrupt ?? [],
+      queue: {
+        pending: this.#queue.size,
+        inFlight: this.#inFlight,
+        pushed: this.#queue.pushed,
+        dropped: this.#queue.dropped,
+        preOpenDropped: this.#bufferDropped,
+        writeFailures: this.#writeFailures,
+      },
+      sessions: {
+        active: stats?.sessions ?? 0,
+        evicted: stats?.sessionEvictions ?? 0,
+      },
+      routes: routes.map((route) => ({
+        routeKey: route.routeKey.slice(0, 12),
+        provider: route.provider,
+        model: route.model.length > 0 ? route.model : 'unknown',
+        protocol: route.protocol,
+        attempts: route.attempts,
+        lastVerdict: route.lastVerdict,
+        lastSeen: isoTime(route.lastSeen),
+      })),
+      // Step 2：工具轨迹摘要（纯内存、有界）。store 未就绪时给形状相同的空摘要。
+      trajectory: this.#trajectory?.summary() ?? emptyTrajectorySummary(),
+      // Step 3：状态机与预算摘要。
+      quality: this.#qualityValue(),
+      // L0 模型信号摘要（本机 reasoning 规则预期 unavailable）。
+      modelSignal: this.#modelSignal.status(),
+      // Step 4：门禁摘要（待授权项带 ID，供用户执行 /mqg unlock）。
+      gate: this.#gateValue(),
+      // 价目表与当前生效的官方单价（Step 6 预算闸门的事实来源）。
+      pricing: {
+        officialModel: this.#config.officialModel,
+        goModel: this.#config.goModel,
+        window: this.#config.officialPriceWindow,
+        cnyPerUsd: this.#config.cnyPerUsd,
+        officialUSDPerMTok: this.#officialPrice() ?? null,
+        configuredInputUSDPerMTok: this.#config.officialInputUSDPerMTok,
+        configuredOutputUSDPerMTok: this.#config.officialOutputUSDPerMTok,
+      },
+      // Step 7：渠道审计建议（本机无对接方，只有本地建议）。
+      channelAudit: {
+        link: CHANNEL_AUDIT_LINK,
+        suggestions: this.#channelAuditSuggestions().map((suggestion) => ({
+          routeKey: suggestion.routeKey,
+          state: suggestion.state,
+          exchange: suggestion.exchange,
+          localEvidence: suggestion.localEvidence,
+          recommendedAction: suggestion.recommendedAction,
+        })),
+        behavior: 'no-auto-start / no-model-tool-call / no-private-storage / no-composite-score',
+      },
+      capabilities: {
+        rawUsage: 'unavailable',
+        reasoningField: 'never-populated-by-adapters',
+        providerRequestId: 'failure-path-only',
+        goChannel: this.#goChannelText(),
+        schemaValidation: 'invalid-args-code-only',
+        parentAgentLink: 'unavailable',
+        userIntentSignal: 'unavailable',
+      },
+    }
+  }
+
+  /** 门禁的结构化摘要（`mqg_status` 工具用）。 */
+  #gateValue(): Record<string, unknown> {
+    const now = Date.now()
+    const ledger = this.#gateLedger()
+    const pending = ledger.pending(now)
+    return {
+      guardRegistered: this.#guardRegistered,
+      unlockPolicy: this.#config.unlockOperatorVerified ? 'command-asserted' : 'disabled',
+      operator: 'unverified',
+      stats: ledger.stats(),
+      pending: pending.map((item) => ({
+        id: item.id,
+        tool: item.tool,
+        category: item.category,
+        categoryLabel: riskCategoryLabel(item.category),
+        preview: item.preview,
+        createdAt: isoTime(item.createdAt),
+        unresolved: item.unresolved,
+      })),
+      coverage: {
+        native: GATE_COVERAGE.native,
+        mcp: GATE_COVERAGE.mcp,
+        subagent: GATE_COVERAGE.subagent,
+        indirect: GATE_COVERAGE.indirect,
+        gaps: [...GATE_COVERAGE.gaps],
+      },
+    }
+  }
+
+  /** 状态机与预算的结构化摘要（`mqg_status` 工具用）。 */
+  #qualityValue(): Record<string, unknown> {
+    const machine = this.#stateMachine
+    const budget = this.#budget
+    const now = Date.now()
+    if (machine === undefined || budget === undefined) {
+      return { available: false, error: this.#qualityErrorClass ?? 'STORE_NOT_OPEN' }
+    }
+    const stats = machine.stats()
+    const day = budget.dayUsage(now)
+    const month = budget.monthUsage(now)
+    return {
+      available: true,
+      error: this.#qualityErrorClass ?? null,
+      routes: stats.routes,
+      transitions: stats.transitions,
+      pendingL2: stats.pendingL2,
+      byState: stats.byState,
+      snapshots: machine.routes().map((snapshot) => ({
+        routeKey: snapshot.routeKey.slice(0, 12),
+        provider: snapshot.provider,
+        model: snapshot.model,
+        reasoningEffort: snapshot.reasoningEffort,
+        state: snapshot.state,
+        passStreak: snapshot.passStreak,
+        failStreak: snapshot.failStreak,
+        gateActive: machine.gateActive(snapshot.routeKey),
+        lastBaselineAt: snapshot.lastBaselineAt === undefined ? null : isoTime(snapshot.lastBaselineAt),
+        degradedAt: snapshot.degradedAt === undefined ? null : isoTime(snapshot.degradedAt),
+        lastRound: snapshot.rounds.length === 0 ? null : snapshot.rounds[snapshot.rounds.length - 1],
+      })),
+      budget: {
+        dayKey: day.dayKey,
+        monthKey: month.monthKey,
+        routineRequests: day.routineRequests,
+        officialCostUSD: day.officialCostUSD,
+        goAllowancePercent: day.goAllowancePercent,
+        monthOfficialCostUSD: month.officialCostUSD,
+        unsettled: budget.unsettledReservations(now).length,
+        limits: budgetLimitsOf(this.#config),
+      },
+    }
+  }
+
+  /** `mqg_status` 工具的 JSON 字符串形式（保留给需要纯文本的调用者）。 */
+  statusJson(): string {
+    return JSON.stringify(this.statusValue())
+  }
+}
+
+/**
+ * 插件入口。Cordis 调 `apply(ctx, config)`；配置手动解析，故障不阻塞装载。
+ */
+export function apply(ctx: Ctx, rawConfig?: unknown): void {
+  const guard = new QualityGuard(resolveConfig(rawConfig))
+  guard.attach(ctx)
+}

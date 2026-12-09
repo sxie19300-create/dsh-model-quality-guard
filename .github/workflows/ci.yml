@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build & test (node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check (src + tests)
+        run: pnpm run check
+
+      - name: Build
+        run: pnpm run build
+
+      # `lib/` is committed on purpose so the plugin can load without a build step.
+      # That only works if it is never stale, so fail the build when it drifts.
+      - name: Committed lib/ is up to date
+        run: |
+          if [ -n "$(git status --porcelain -- lib)" ]; then
+            echo "::error::lib/ is stale. Run 'pnpm run build' and commit the result."
+            git --no-pager diff --stat -- lib
+            exit 1
+          fi
+
+      - name: Test
+        run: npm test --silent

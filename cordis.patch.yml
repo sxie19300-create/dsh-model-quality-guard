@@ -1,0 +1,29 @@
+# dsh-model-quality-guard 的 Cordis 加载行。
+# 用法：把这些内容合并进 DSH profile 的 cordis.patch.yml（或由 `dsh plugin add` 读取本
+# bundle 的 `dsh.bundle.patch` 自动插入）。`config` 下的字段就是插件配置项，可直接在此调参；
+# 未列出的字段走代码内默认值（见 README §2）。
+#
+# 注意：
+# - `storeDir: ''` 表示 `$DSH_HOME/model-quality-guard`（$DSH_HOME 缺省 ~/.dsh）；
+# - 这里**故意不写任何具体 provider / model**：真实路由属于你的本机环境，
+#   应该在你自己 profile 的 cordis.patch.yml 里用同一 entry id 覆盖，而不是写进公开仓库。
+- insert:
+    - id: model-quality-guard
+      name: dsh-model-quality-guard
+      config:
+        enabled: true
+        activeAuditEnabled: false
+        storeDir: ''
+        # 官方单价不用填：pricing.ts 内置了带采集日期的价目表，会按模型名 +
+        # 时段 + 汇率自动换算成预算所用的美元。留 0 即启用内置表。
+        # 只有价目表里没有的模型才需要手工填，否则官方审计会被 COST_UNCOMPUTABLE 拒绝。
+        officialInputUSDPerMTok: 0
+        officialOutputUSDPerMTok: 0
+        cnyPerUsd: 7.2
+        # peak = 按高峰价预留（默认、最坏）；off-peak = 按空闲价。
+        officialPriceWindow: peak
+        # Go 的额度窗口 DSH 没有接口，只能由你声明本轮占用百分比（0 = 未知 → 拒绝真实审计）。
+        goRoundAllowancePercent: 0
+        goRemainingPercent: 100
+        # 本机 DSH 命令不携带可校验的发起者身份，所以默认停用一次性授权。
+        unlockOperatorVerified: false

@@ -1,0 +1,46 @@
+# Real-host mount and L0 collection evidence
+
+- Date: 2026-12-10
+- Form: real DSH CLI (0.2.2-rc.5, packaged Desktop build) booting a throwaway profile
+  that runs one headless task
+- Result: the plugin **mounted successfully**, created all three long-lived files, and
+  collected real `session/event` traffic
+- The model call itself failed inside that throwaway profile because it could not resolve
+  the stored credential (`MISSING_CREDENTIAL`); that real failure was then correctly
+  classified as a structured error class rather than free text
+
+Provider and model identifiers below are replaced with placeholders: this evidence
+documents the *shape* of the data, and the publisher's own routing is not part of it.
+
+## state.jsonl (hashKey redacted)
+
+```
+{"kind":"meta","v":1,"hashKey":"<redacted>"}
+{"kind":"store","v":1,"t":1796834314842,"store":"model-quality-guard"}
+```
+
+## telemetry.jsonl (one real attempt, zero content)
+
+```
+{"kind":"usage","v":1,"t":1796834314904,"routeKey":"2e8b7b7fe03dfacd","session":"9742af59f4df","agent":"9742af59f4df","turn":1,"step":1,"attempt":1,"seq":15,"eventType":"assistant/attempt","endpointKnown":false,"modelVersionKnown":true,"protocol":"openai-completions","usageSource":"none","retryIndex":0,"verdict":"no-usage","checks":["RAW_USAGE_UNAVAILABLE"],"countsAsCapabilitySample":false,"provider":"<go-provider>","model":"<go-model>","finishReason":"error","latencyMs":13}
+```
+
+## audit.jsonl
+
+```
+{"kind":"error-attribution","v":1,"t":1796834314905,"session":"9742af59f4df","turn":1,"step":1,"seq":15,"errorClass":"MISSING_CREDENTIAL"}
+{"kind":"tool-rule-status","v":1,"t":1796834314905,"session":"9742af59f4df","rule":"SCHEMA_FAILURE_STREAK","available":false,"reason":"NO_VALIDATION_EVENT_SOURCE"}
+{"kind":"tool-rule-status","v":1,"t":1796834314905,"session":"9742af59f4df","rule":"EXCLUDED_USER_REQUESTED_REPEAT","available":false,"reason":"NO_USER_INTENT_SIGNAL"}
+{"kind":"tool-rule-status","v":1,"t":1796834314905,"session":"9742af59f4df","rule":"PARENT_AGENT_SEPARATION","available":false,"reason":"NO_PARENT_AGENT_SIGNAL"}
+```
+
+## What this establishes
+
+1. The plugin mounted in a real host, opened the store, registered its listeners, and shut
+   down cleanly.
+2. A real `session/event` attempt was parsed into a correct `routeKey`, `provider`, `model`
+   and `protocol` (the official-style route resolved to `anthropic-messages`, the
+   subscription route to `openai-completions`).
+3. A real failure was attributed to the structured class `MISSING_CREDENTIAL` instead of a
+   free-text message.
+4. Nothing written to disk contains a prompt, reasoning text, tool-argument body, or secret.

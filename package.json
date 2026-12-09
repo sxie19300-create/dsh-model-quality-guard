@@ -1,0 +1,62 @@
+{
+  "name": "dsh-model-quality-guard",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Passive model-quality guard for DeepSeek Harness: zero-extra-request usage observation, synthesized paired probes, and a DEGRADED-only high-risk tool gate.",
+  "license": "MIT",
+  "author": "sxie19300-create",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sxie19300-create/dsh-model-quality-guard.git"
+  },
+  "homepage": "https://github.com/sxie19300-create/dsh-model-quality-guard#readme",
+  "bugs": {
+    "url": "https://github.com/sxie19300-create/dsh-model-quality-guard/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "llm",
+    "observability",
+    "model-quality",
+    "telemetry",
+    "privacy"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
+    "LICENSE",
+    "tsconfig.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "node --test",
+    "verify": "pnpm run check && pnpm run build && pnpm run test"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-atomic-write": "0.2.2-rc.5"
+  }
+}

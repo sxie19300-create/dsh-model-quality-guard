@@ -1,0 +1,28 @@
+# 门禁真机管线验证输出
+
+- 时间：2026-12-10
+- 被测对象：本机安装的 `@deepseek-ai/dsh-tools` 真实 `ToolExecutionPipeline`（lib/pipeline.js）
+- 门禁代码：插件自己的 `lib/gate.js`（与运行时同一份）
+- 无网络、无模型、无凭据、无副作用
+
+```
+PASS  A1 pre-execute deny 阻止进入工具体  — kind=post-result bodyCalls=0
+PASS  A2 deny 结果带结构化错误身份 MQG_*  — isError=true code=MQG_DEGRADED_HIGH_RISK
+PASS  A3 deny 时 guard 未运行（提前短路）  — guardRuns=0
+PASS  A4 生成了用户可读拒绝 ID  — MQG-BVYQ
+PASS  B1 其他监听器的 allow 无法撤销 guard 的拒绝  — kind=post-result bodyCalls=0 downstreamRan=true
+PASS  B2 guard 确实运行了（final 否决链存在）  — guardRuns=1
+PASS  B3 执行顺序为 pre-execute → 下游 allow → guard  — pre-execute:start>pre-execute:allow>downstream:allow>guard
+PASS  B4 无授权时 guard 不消费任何东西  — {"pending":1,"authorizations":0,"denied":1,"unlocked":0,"consumed":0,"expired":0}
+PASS  E0 授权建立成功  — 
+PASS  E1 有授权时 pre-execute allow + guard 消费后放行一次  — kind=dispatch
+PASS  E2 授权被原子消费一次  — {"pending":1,"authorizations":0,"denied":1,"unlocked":1,"consumed":1,"expired":0}
+PASS  E3 授权用尽后第二次调用重新被拒绝  — kind=post-result
+PASS  E4 第二次不再消费  — {"pending":1,"authorizations":0,"denied":1,"unlocked":1,"consumed":1,"expired":0}
+PASS  C1 未降级时放行到 dispatch（门禁不干扰正常路径）  — kind=dispatch
+PASS  C2 未降级时 guard 弃权  — guardRuns=1
+PASS  D1 降级路由上的低危只读调用放行  — kind=dispatch
+
+SUMMARY 16/16 passed
+
+```

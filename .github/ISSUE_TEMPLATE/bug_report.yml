@@ -1,0 +1,73 @@
+name: Bug report
+description: Something behaves differently from what the README or SECURITY.md promises
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste prompt text, tool arguments, model output, or lines from your
+        `telemetry.jsonl` / `audit.jsonl` / `state.jsonl`.** Digests and codes are enough.
+        Anything that could leak store contents or bypass the gate belongs in a private
+        security advisory, not here.
+
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DeepSeek Harness version
+      placeholder: "0.2.2-rc.5"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: From `package.json`, or the commit you built.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - passive observation / telemetry
+        - tool trajectory / loop detection
+        - capability state machine
+        - budget ledger
+        - high-risk gate / authorization
+        - probes / statistics
+        - transport / `/mqg check`
+        - channel-audit advice
+        - documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened
+      description: Include the relevant structured error code or record `kind`, never raw payloads.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+      description: If the README or SECURITY.md promises it, quote the sentence.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Minimal steps. A failing test against `src/` is the ideal reproduction.
+
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `/mqg status`
+      description: Redact provider and model names if they are private.
+      render: json
