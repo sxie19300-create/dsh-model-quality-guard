@@ -28,7 +28,9 @@ the store directory drops all linkage.
 
 ## Filesystem handling
 
-- Store directory `0o700`, files `0o600`.
+- Store directory `0o700` when created (an existing directory keeps its own mode).
+- Files are `0o600`: created that way, and re-tightened on every open, so a file that was left
+  world-readable by an older version or another tool does not stay that way.
 - Appends are serialized in-process and guarded across processes by a `<file>.lock` sibling.
 - A single record larger than 8 KiB is rejected rather than written.
 - A half-written trailing line is repaired and reported; a **mid-file** parse failure marks

@@ -6,18 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
-
-- `CONTRIBUTING.md`, an issue form and a pull-request checklist, so changes to `src/` keep the
-  privacy and `lib/` freshness rules visible.
-
-### Fixed
-
-- README badge now states Node.js ≥ 24, matching `engines.node` and the install section.
-
 ## [0.2.0] — 2026-12-10
 
 First public release. Implements the full MQG V1 scope.
+
+### Packaging
+
+- `CONTRIBUTING.md`, a bug-report issue form, a pull-request checklist, `.editorconfig` and
+  `.nvmrc`, so changes to `src/` keep the privacy and `lib/` freshness rules visible.
+
+### Fixed
+
+- **POSIX file permissions are enforced, not only applied at creation.** `appendFile`'s `mode`
+  only takes effect when the file is created, so a store file that already existed with looser
+  permissions (0644) silently stayed world-readable. `JsonlFile.open()` now tightens it to `0o600`
+  on every open, which is what `SECURITY.md` already promised.
+- README badge now states Node.js ≥ 24, matching `engines.node` and the install section.
 
 ### Added
 

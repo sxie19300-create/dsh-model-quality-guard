@@ -9,7 +9,7 @@
  * 追加。不要用 `writeFileAtomic`：那是整文件替换，会丢并发追加。
  */
 
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { appendFile, chmod, mkdir, readFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
@@ -143,6 +143,22 @@ export class JsonlFile {
     this.#dirReady = true
   }
 
+  /**
+   * 把已存在的文件收紧到 `0o600`（仅 POSIX）。
+   *
+   * `appendFile` / `writeFile` 的 `mode` 只在**创建**时生效；文件已存在时权限原样保留。
+   * SECURITY.md 承诺 store 文件为 `0o600`，所以这里显式 chmod 一次，避免历史遗留的宽松权限
+   * 被继承。文件尚未创建（ENOENT）时无事可做。
+   */
+  async #enforceFileMode(): Promise<void> {
+    if (process.platform === 'win32') return
+    try {
+      await chmod(this.#file, FILE_MODE)
+    } catch (error) {
+      if (errorClassOf(error) !== 'ENOENT') throw error
+    }
+  }
+
   /** 读全文；文件不存在视为空。 */
   async #readText(): Promise<string> {
     try {
@@ -201,6 +217,7 @@ export class JsonlFile {
             text = text + '\n' + repairLine + '\n'
             repairs.push(repair)
           }
+          await this.#enforceFileMode()
           const parsed = parseLines(text)
           const result: OpenResult = { repairs, recordCount: parsed.records.length }
           if (parsed.corruptAt !== undefined) result.corruptAt = parsed.corruptAt
