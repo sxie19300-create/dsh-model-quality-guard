@@ -948,6 +948,9 @@ export class QualityGuard {
         l0SignalClearedFor: ({ routeKey, now }) => this.#l0SignalCleared(routeKey, now),
         emitAudit: (record) => {
           this.#queue.push({ target: 'audit', record: record as unknown as ModelAuditSink })
+          // 探针审计不在 session 事件热路径上：没有后续事件时队列不会被唤醒，
+          // 因此这里必须主动触发 drain，否则 probe-round 会一直留在内存队列里。
+          this.scheduleDrain()
         },
         config: {
           go,
@@ -973,6 +976,8 @@ export class QualityGuard {
       target: 'audit',
       record: { kind: 'probe-outcome', v: 1, t: Date.now(), level, roundId, outcome } as unknown as ModelAuditSink,
     })
+    // 同上：本轮结束后可能长时间没有新的 session 事件，必须立即落盘。
+    this.scheduleDrain()
   }
 
   /** 当前生效的官方单价（美元/百万 token）；`undefined` 表示不可计算。 */
