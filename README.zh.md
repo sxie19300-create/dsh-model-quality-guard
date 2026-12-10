@@ -315,7 +315,7 @@ pnpm run test    # 358 条
   「pre-execute 拒绝阻止工具体」「别的监听器 allow 撤不掉 guard 拒绝」「授权恰好用一次」
 - `real-host.txt`：完整插件在真实 DSH 宿主里装载、采集真实 attempt、正确归类真实失败
 
-V0.3 另做了真实宿主验收：双路由（`opencode-go` / `deepseek-account`）被动采集（含完整思考流
+V0.3 另做了真实宿主验收：双路由（订阅 Go 路由 + 官方 account 路由）被动采集（含完整思考流
 与 Proxy 字节计数）、28,878 字节真实思考正文零泄漏、门禁 16/16 + 真机高危 `pwsh` 拦截，以及一次
 真实 `/mqg check 1`（Go=2/官方=0，L1 PASS，`UNKNOWN → HEALTHY`，预算预留与结算）。
 **未真机验收**：Phase 6B（`/mqg check 2` 配对闭环，因当日 routine 上限与双侧模型不匹配跳过）、

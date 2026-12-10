@@ -59,9 +59,10 @@ per-route capability reporting, and the first real-host active-probe closure (L1
 Verified on DSH `0.2.2-rc.5` in an isolated temporary profile (headless bundle; the desktop profile
 and the main worktree were never modified or reloaded):
 
-- **Passive collection on both routes** — `opencode-go` (openai-completions) and
-  `deepseek-account` (anthropic-messages), including at least one complete thinking stream per
-  route; the opt-in proxy track observed non-zero UTF-8 byte counts (`proxy=1, proxyZero=0`).
+- **Passive collection on both route families** — a subscription Go route (`openai-completions`)
+  and the official account route (`anthropic-messages`), including at least one complete thinking
+  stream per route; the opt-in proxy track observed non-zero UTF-8 byte counts
+  (`proxy=1, proxyZero=0`).
 - **Privacy** — 1,188 real thinking-body fragments / **28,878 bytes** compared against all MQG
   surfaces (three JSONL files, both status surfaces): **0 leaked windows**. Proxy bytes never
   entered the token audit or the budget ledger.
