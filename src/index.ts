@@ -16,7 +16,15 @@
  */
 
 import { resolveStoreDir, errorClassOf, Store } from './state.ts'
-import { BoundedRecordQueue, MAX_QUEUE_RECORDS, Observer, protocolForProvider } from './observe.ts'
+import {
+  BoundedRecordQueue,
+  MAX_QUEUE_RECORDS,
+  Observer,
+  protocolForProvider,
+  proxySignalFromStream,
+  REASONING_MEASUREMENT_VERSION,
+  type ReasoningSignal,
+} from './observe.ts'
 import { Pseudonymizer, setHashKey } from './redact.ts'
 import { Trajectory, emptyTrajectorySummary } from './trajectory.ts'
 import { StateMachine, MQG_STATES, type MqgState } from './statemachine.ts'
@@ -101,6 +109,8 @@ export const DEFAULT_CONFIG: MqgConfig = {
   officialOutputUSDPerMTok: 0,
   cnyPerUsd: 7.2,
   officialPriceWindow: 'peak',
+  // V0.3：Proxy 双轨采集默认关闭；开启只做有界 UTF-8 字节计数，绝不保留正文。
+  reasoningProxyEnabled: false,
 }
 
 /** 普通对象判定（配置来自 Cordis，形状不可信）。 */
@@ -187,6 +197,7 @@ export function resolveConfig(raw: unknown): MqgConfig {
     officialOutputUSDPerMTok: readFloat(source.officialOutputUSDPerMTok, 0, 1000, d.officialOutputUSDPerMTok),
     cnyPerUsd: readFloat(source.cnyPerUsd, 1, 30, d.cnyPerUsd),
     officialPriceWindow: source.officialPriceWindow === 'off-peak' ? 'off-peak' : d.officialPriceWindow,
+    reasoningProxyEnabled: readBool(source.reasoningProxyEnabled, d.reasoningProxyEnabled),
   }
 }
 
@@ -251,7 +262,85 @@ type PendingRecord =
 /** 打开 store 之前收到的事件（有界缓冲，open 成功后按原序重放）。 */
 interface BufferedEvent {
   sessionId: string
+  /** **已净化**的事件：所有可见思考正文在进入缓冲前已被替换为空串。 */
   event: SessionEvent
+  /** 净化前算好的 Proxy 测量（Proxy 关闭时省略）。 */
+  reasoningSignal?: ReasoningSignal
+}
+
+/**
+ * 启动缓冲的隐私净化（V0.3）。
+ *
+ * 缓冲里保存的是"稍后要重放给观察器"的完整事件，而 `assistant/message` 的
+ * `data.stream`（`reasoning-chunks.texts`、`block-end.block.text`）与
+ * `data.message.content`（reasoning 块）都可能带**完整思考正文**。因此：
+ *
+ * 1. 进入缓冲**之前**就把这些正文替换为空串（结构、计数、finish 等元数据全部保留）；
+ * 2. 若 Proxy 已开启，在剥离前同步算出"字节数 + 是否完整"，重放时直接把结果交给
+ *    观察器 —— 既不需要、也不允许在缓冲里保留正文。
+ *
+ * 只做浅拷贝与必要数组重建，绝不修改宿主传入的原事件对象。
+ */
+export function sanitizeSessionEventForBuffer(
+  event: SessionEvent,
+  options: { reasoningProxyEnabled: boolean },
+): { event: SessionEvent; reasoningSignal?: ReasoningSignal } {
+  const envelope = isRecord(event) ? event : undefined
+  if (envelope === undefined) return { event }
+  const data = isRecord(envelope.data) ? envelope.data : undefined
+  if (data === undefined) return { event }
+
+  // 1) 先按需要算 Proxy 测量（此时正文还在）。
+  const reasoningSignal = options.reasoningProxyEnabled ? proxySignalFromStream(data.stream) : undefined
+
+  // 2) 剥离思考正文（保留结构）。
+  const nextData: Record<string, unknown> = { ...data }
+  let changed = false
+  if (Array.isArray(data.stream)) {
+    const stream = data.stream.map((entry: unknown) => sanitizeStreamRecord(entry))
+    nextData.stream = stream
+    changed = true
+  }
+  const message = isRecord(data.message) ? data.message : undefined
+  if (message !== undefined && Array.isArray(message.content)) {
+    nextData.message = {
+      ...message,
+      content: message.content.map((block: unknown) => sanitizeContentBlock(block)),
+    }
+    changed = true
+  }
+  if (!changed) {
+    return reasoningSignal === undefined ? { event } : { event, reasoningSignal }
+  }
+  const sanitized = { ...envelope, data: nextData } as unknown as SessionEvent
+  return reasoningSignal === undefined ? { event: sanitized } : { event: sanitized, reasoningSignal }
+}
+
+/** 净化一条 stream 元素：只清思考正文，其余结构原样保留。 */
+function sanitizeStreamRecord(entry: unknown): unknown {
+  const record = isRecord(entry) ? entry : undefined
+  if (record === undefined) return entry
+  if (record.type === 'reasoning-chunks' && Array.isArray(record.texts)) {
+    return { ...record, texts: [] }
+  }
+  if (record.type !== 'chunk') return entry
+  const chunk = isRecord(record.chunk) ? record.chunk : undefined
+  if (chunk === undefined) return entry
+  if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+    return { ...record, chunk: { ...chunk, text: '' } }
+  }
+  if (chunk.type !== 'block-end') return entry
+  const block = isRecord(chunk.block) ? chunk.block : undefined
+  if (block === undefined || block.type !== 'reasoning') return entry
+  return { ...record, chunk: { ...chunk, block: { ...block, text: '' } } }
+}
+
+/** 净化一个消息内容块：只清 reasoning 正文。 */
+function sanitizeContentBlock(block: unknown): unknown {
+  const record = isRecord(block) ? block : undefined
+  if (record === undefined) return block
+  if (record.type !== 'reasoning' || typeof record.text !== 'string') return block
+  return { ...record, text: '' }
 }
 
 /** 从 `session/event` 的第一个参数里取会话 id（只读 `id`，不碰其他字段）。 */
@@ -554,6 +643,7 @@ export class QualityGuard {
     this.#observer = new Observer({
       pseudonymizer,
       emit: emitRecord,
+      reasoningProxyEnabled: this.#config.reasoningProxyEnabled,
       onSample: (sample) => {
         this.#onModelSignalSample(sample)
       },
@@ -580,7 +670,9 @@ export class QualityGuard {
     this.#buffer = []
     for (const item of buffered) {
       // 与 Step 1 一致：open 前缓冲的事件按**原序**同时重放给两个纯计算器。
-      this.#observer.handle(item.sessionId, item.event)
+      // V0.3：缓冲里的思考正文已在入缓冲前剥离；Proxy 测量用净化前算好的结果。
+      const hint = item.reasoningSignal === undefined ? undefined : { reasoningSignal: item.reasoningSignal }
+      this.#observer.handle(item.sessionId, item.event, hint)
       this.#trajectory.handle(item.sessionId, item.event)
     }
     if (this.#queue.size > 0) this.scheduleDrain()
@@ -610,9 +702,16 @@ export class QualityGuard {
     }
   }
 
-  /** open 前缓存事件（有界，溢出丢最旧）。 */
+  /** open 前缓存事件（有界，溢出丢最旧）。思考正文在**进入缓冲前**已剥离。 */
   #bufferEvent(sessionId: string, event: SessionEvent): void {
-    this.#buffer.push({ sessionId, event })
+    const sanitized = sanitizeSessionEventForBuffer(event, {
+      reasoningProxyEnabled: this.#config.reasoningProxyEnabled,
+    })
+    this.#buffer.push(
+      sanitized.reasoningSignal === undefined
+        ? { sessionId, event: sanitized.event }
+        : { sessionId, event: sanitized.event, reasoningSignal: sanitized.reasoningSignal },
+    )
     while (this.#buffer.length > MAX_QUEUE_RECORDS) {
       this.#buffer.shift()
       this.#bufferDropped += 1
@@ -1075,6 +1174,7 @@ export class QualityGuard {
         .map(([reason, count]) => `${reason}=${String(count)}`)
         .join(' ')
       lines.push(`  excluded: ${excludedText.length > 0 ? excludedText : 'none'}`)
+      lines.push(`  proxyCollection: ${this.#config.reasoningProxyEnabled ? 'enabled' : 'disabled（默认）'}`)
     }
     // ---- Step 4：高危门禁 ----
     const gate = this.#gateLedger()
@@ -1205,7 +1305,9 @@ export class QualityGuard {
       lines.push(
         `  · ${route.routeKey.slice(0, 12)} provider=${route.provider} model=${model} ` +
           `protocol=${route.protocol} attempts=${route.attempts} lastVerdict=${route.lastVerdict} ` +
-          `lastSeen=${isoTime(route.lastSeen)}`,
+          `lastSeen=${isoTime(route.lastSeen)} reasoning=usage:${String(route.reasoning.usage)}` +
+          `,proxy:${String(route.reasoning.proxy)},zero:${String(route.reasoning.proxyZero)}` +
+          `,unavailable:${String(route.reasoning.unavailable)}`,
       )
     }
     lines.push('capabilities:')
@@ -1296,6 +1398,7 @@ export class QualityGuard {
         attempts: route.attempts,
         lastVerdict: route.lastVerdict,
         lastSeen: isoTime(route.lastSeen),
+        reasoning: route.reasoning,
       })),
       // Step 2：工具轨迹摘要（纯内存、有界）。store 未就绪时给形状相同的空摘要。
       trajectory: this.#trajectory?.summary() ?? emptyTrajectorySummary(),
@@ -1308,6 +1411,11 @@ export class QualityGuard {
           reason: 'DETECTOR_DISABLED',
           error: this.#modelSignalErrorClass ?? 'INVALID_CONFIG',
         },
+      // V0.3：Proxy 双轨采集开关与算法版本（只报可用性，不暴露任何正文）。
+      reasoningProxy: {
+        enabled: this.#config.reasoningProxyEnabled,
+        measurementVersion: REASONING_MEASUREMENT_VERSION,
+      },
       // Step 4：门禁摘要（待授权项带 ID，供用户执行 /mqg unlock）。
       gate: this.#gateValue(),
       // 价目表与当前生效的官方单价（Step 6 预算闸门的事实来源）。

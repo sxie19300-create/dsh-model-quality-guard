@@ -117,8 +117,32 @@ export type SignalClass = 'ANOMALOUS' | 'NORMAL' | 'INCONCLUSIVE' | 'UNAVAILABLE
 - 截断窗口 = 过滤后最后 `truncationWindow = 10` 条可比样本；窗口未填满时只能
   `INCONCLUSIVE / window-incomplete`，不能声称 NORMAL。
 
-## 4. 基准晋升门禁（V0.3 关键）
+## 3.5 Proxy 采集与隐私例外（V0.3 Phase 3）
 
+`src/observe.ts` 的 `proxySignalFromStream()` 只在**可信 Usage 缺失 `reasoningTokens`**
+且配置 `reasoningProxyEnabled === true` 时启用，按已核实的持久化表示（`reasoning-chunks`
+的 `texts`、`block-end.block.text`）同步计数：
+
+- **去重**：同一思考块同时有增量与 `block-end` 时只取增量，绝不把两者相加；
+- **完整体**：必须同时有 `block-start`/`block-end`、终止 `finish`（`stop`/`tool-calls`/
+  `max-tokens`）；中断、缺帧、格式未知、超扫描上限、无法证明完整 → `unavailable`；
+- **显式 0**：只有"完整且确实没有思考内容"才允许 Proxy `0`；Usage 明确上报的 `0`
+  优先级更高（先于 Proxy）；
+- **扫描上限**：`PROXY_MAX_STREAM_ITEMS`(2048) / `PROXY_MAX_TEXTS`(4096) /
+  `PROXY_MAX_TEXT_BYTES`(256 KiB) / `PROXY_MAX_BLOCKS`(256)，超限记 `unavailable`。
+
+隐私红线（本例外条款）：允许的中间量只有 **UTF-8 字节数、`complete` 布尔、
+`measurementVersion`、稳定的 `unavailable` reason**。禁止保存/缓存正文、生成摘要、
+计算正文哈希、输出或外发正文；该约束覆盖启动缓冲、异步队列、异常路径和
+`ctx.effect()` 卸载。
+
+**启动缓冲条款**：`index.ts` 的 `#bufferEvent()` 在事件进入缓冲**之前**调用
+`sanitizeSessionEventForBuffer()`——把 `reasoning-chunks.texts`、`block-end.block.text`、
+`message.content` 里的 reasoning 正文替换为空串（结构、计数、finish 全部保留），并在
+剥离前算出 Proxy 测量随缓冲项保存；回放时通过 `Observer.handle()` 的
+`reasoningSignal` 参数带入，缓冲里因此**不出现任何正文**。
+
+## 4. 基准晋升门禁（V0.3 关键）
 | 场景 | 行为 |
 | --- | --- |
 | 调用方传 `promotionAllowed: false`（SUSPECT/DEGRADED/RECOVERING 期间） | 样本仍进入**近期观察窗口**（窗口持续更新），但 `eligible=false`，**永不晋升为健康基准** |

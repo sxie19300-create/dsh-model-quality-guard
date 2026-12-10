@@ -339,6 +339,16 @@ export interface MqgConfig {
   cnyPerUsd: number
   /** 官方计价时段：`peak`（默认，预留取最坏）或 `off-peak`。 */
   officialPriceWindow: 'peak' | 'off-peak'
+
+  /* ---- V0.3：Reasoning 双轨采集 ---- */
+
+  /**
+   * 是否启用 Proxy 双轨采集（**默认 false**）。
+   *
+   * 启用后只在可信 Usage 缺失 reasoning 字段时，同步、局部、有界地统计可见思考文本
+   * 的 UTF-8 字节数；不保存正文、不缓存正文、不计算正文哈希、不输出正文。
+   */
+  reasoningProxyEnabled: boolean
 }
 
 /** 命令返回体：不抛异常，统一用这个形状。 */

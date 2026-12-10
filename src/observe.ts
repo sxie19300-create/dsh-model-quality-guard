@@ -31,6 +31,230 @@ export const MAX_ROUTES = 256
 /** 待落盘记录队列上限（§3.8）。 */
 export const MAX_QUEUE_RECORDS = 256
 
+/* ------------------------------------------------------------------ *
+ * V0.3 · Reasoning 双轨测量（Phase 3：Proxy）
+ * ------------------------------------------------------------------ */
+
+/** Proxy / Usage 测量算法版本（与 `modelsignal.ts` 的测量版本约定一致）。 */
+export const REASONING_MEASUREMENT_VERSION = 1
+
+/** 单次 stream 扫描最多查看的元素数（有界 CPU）。 */
+export const PROXY_MAX_STREAM_ITEMS = 2048
+/** 单次扫描最多累计的思考片段数。 */
+export const PROXY_MAX_TEXTS = 4096
+/** 单次扫描最多处理的思考文本字节数（含 block-end 的最终文本）。 */
+export const PROXY_MAX_TEXT_BYTES = 256 * 1024
+/** 单次扫描最多追踪的思考块数。 */
+export const PROXY_MAX_BLOCKS = 256
+
+/**
+ * Reasoning 测量信号（可辨识联合）。
+ *
+ * - `usage`：服务端明确上报的 reasoning token（**显式的 0 有效**，优先级最高）。
+ * - `proxy`：本地对可见思考文本做的 UTF-8 字节计数；只有**确认本次思考流完整**时才允许
+ *   落入这个变体（`complete: true` 是类型的一部分，不是注释）。
+ * - `unavailable`：缺失 / 中断 / 缺帧 / 格式未知 / 达扫描上限 / 无法证明完整。
+ *
+ * 隐私红线：`proxy` 只携带**字节数**，绝不携带正文、摘要、哈希或任何可还原内容。
+ */
+export type ReasoningSignal =
+  | { source: 'usage'; value: number; unit: 'tokens'; measurementVersion: number }
+  | { source: 'proxy'; value: number; unit: 'utf8_bytes'; complete: true; measurementVersion: number }
+  | { source: 'unavailable'; reason: string }
+
+/** 持久化 stream 里允许出现的外层元素类型（其余一律视为格式未知）。 */
+const KNOWN_STREAM_ITEM_TYPES: ReadonlySet<string> = new Set([
+  'chunk',
+  'text-chunks',
+  'reasoning-chunks',
+  'tool-call-chunks',
+])
+
+/** 原始 `chunk` 里允许出现的内层类型。 */
+const KNOWN_CHUNK_TYPES: ReadonlySet<string> = new Set([
+  'block-start',
+  'block-end',
+  'usage',
+  'finish',
+  'text-delta',
+  'reasoning-delta',
+  'tool-call-delta',
+])
+
+/** 一次思考流扫描的块级账本（只存计数，不存文本）。 */
+interface ReasoningBlockLedger {
+  started: boolean
+  ended: boolean
+  /** 增量片段累计的 UTF-8 字节数。 */
+  deltaBytes: number
+  /** `block-end.block.text` 的 UTF-8 字节数（作为没有增量时的兜底）。 */
+  finalBytes?: number
+}
+
+/** UTF-8 字节数（只接受字符串；绝不读取/保留内容）。 */
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+/**
+ * 从持久化 stream 同步计算 Proxy 测量（只数思考文本的 UTF-8 字节数）。
+ *
+ * 完整体判定（任一不满足 → `unavailable`）：
+ *   1. `stream` 是数组，元素数与累计文本量都在扫描上限内；
+ *   2. 所有外层/内层类型都在已知集合里（未来格式变化一律拒绝，不猜）；
+ *   3. 存在终止 `finish` 且其 `reason.kind ∈ {stop, tool-calls, max-tokens}`；
+ *   4. 每个思考块都有 `block-start` 与 `block-end`（没有半截思考流）。
+ *
+ * 去重：同一思考块同时有增量 `texts` 与 `block-end.block.text` 时**只取增量**，
+ * 绝不把"增量 + 最终文本"相加；没有增量时才用 block-end 兜底。
+ *
+ * 只有"完整且确实没有思考内容"才会返回 `proxy 0`。
+ */
+export function proxySignalFromStream(stream: unknown): ReasoningSignal {
+  if (!Array.isArray(stream)) return { source: 'unavailable', reason: 'NO_STREAM' }
+  if (stream.length > PROXY_MAX_STREAM_ITEMS) return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+
+  const blocks = new Map<number, ReasoningBlockLedger>()
+  const ensureBlock = (index: number): ReasoningBlockLedger => {
+    const existing = blocks.get(index)
+    if (existing !== undefined) return existing
+    const created: ReasoningBlockLedger = { started: false, ended: false, deltaBytes: 0 }
+    blocks.set(index, created)
+    return created
+  }
+
+  let finishKind: string | undefined
+  let textsProcessed = 0
+  let bytesProcessed = 0
+
+  const addText = (text: string): 'ok' | 'limit' | 'invalid' => {
+    textsProcessed += 1
+    if (textsProcessed > PROXY_MAX_TEXTS) return 'limit'
+    if (text.length > PROXY_MAX_TEXT_BYTES) return 'limit'
+    const bytes = utf8Bytes(text)
+    bytesProcessed += bytes
+    if (bytesProcessed > PROXY_MAX_TEXT_BYTES) return 'limit'
+    return 'ok'
+  }
+
+  for (const entry of stream) {
+    const record = asRecord(entry)
+    if (record === undefined) return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+    const type = strField(record, 'type')
+    if (type === undefined || !KNOWN_STREAM_ITEM_TYPES.has(type)) {
+      return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+    }
+
+    if (type === 'reasoning-chunks') {
+      const index = numField(record, 'index')
+      const texts = record.texts
+      if (index === undefined || !Array.isArray(texts)) {
+        return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      }
+      if (!blocks.has(index) && blocks.size >= PROXY_MAX_BLOCKS) {
+        return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+      }
+      const block = ensureBlock(index)
+      for (const text of texts) {
+        if (typeof text !== 'string') return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+        const status = addText(text)
+        if (status === 'limit') return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+        block.deltaBytes += utf8Bytes(text)
+      }
+      continue
+    }
+
+    if (type === 'text-chunks' || type === 'tool-call-chunks') continue
+
+    // type === 'chunk'：只解读结构性块，正文类 delta 只按类型识别、不取内容。
+    const chunk = asRecord(record.chunk)
+    if (chunk === undefined) return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+    const chunkType = strField(chunk, 'type')
+    if (chunkType === undefined || !KNOWN_CHUNK_TYPES.has(chunkType)) {
+      return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+    }
+
+    if (chunkType === 'block-start') {
+      const index = numField(chunk, 'index')
+      const blockType = strField(chunk, 'blockType')
+      if (index === undefined || blockType === undefined) {
+        return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      }
+      if (blockType !== 'reasoning') continue
+      if (!blocks.has(index) && blocks.size >= PROXY_MAX_BLOCKS) {
+        return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+      }
+      ensureBlock(index).started = true
+      continue
+    }
+
+    if (chunkType === 'block-end') {
+      const index = numField(chunk, 'index')
+      const blockValue = asRecord(chunk.block)
+      const blockType = strField(blockValue, 'type')
+      if (index === undefined || blockType === undefined) {
+        return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      }
+      if (blockType !== 'reasoning') continue
+      const block = ensureBlock(index)
+      if (!block.started) return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      const text = typeof blockValue?.text === 'string' ? blockValue.text : ''
+      const status = addText(text)
+      if (status === 'limit') return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+      if (status === 'invalid') return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      block.ended = true
+      block.finalBytes = utf8Bytes(text)
+      continue
+    }
+
+    if (chunkType === 'finish') {
+      const reason = asRecord(chunk.reason)
+      finishKind = reason === undefined ? undefined : strField(reason, 'kind')
+      continue
+    }
+
+    if (chunkType === 'reasoning-delta') {
+      // 适配器原始流形态（理论上落盘时会被压缩成 reasoning-chunks；兼容旧日志）。
+      const index = numField(chunk, 'index')
+      if (index === undefined) return { source: 'unavailable', reason: 'UNKNOWN_STREAM_FORMAT' }
+      if (!blocks.has(index) && blocks.size >= PROXY_MAX_BLOCKS) {
+        return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+      }
+      const block = ensureBlock(index)
+      block.started = true
+      const text = typeof chunk.text === 'string' ? chunk.text : ''
+      const status = addText(text)
+      if (status === 'limit') return { source: 'unavailable', reason: 'SCAN_LIMIT' }
+      block.deltaBytes += utf8Bytes(text)
+      continue
+    }
+
+    // usage / text-delta / tool-call-delta：不携带思考文本，直接跳过。
+  }
+
+  if (finishKind === undefined) return { source: 'unavailable', reason: 'MISSING_FINISH' }
+  const terminalKinds: ReadonlySet<string> = new Set(['stop', 'tool-calls', 'max-tokens'])
+  if (!terminalKinds.has(finishKind)) {
+    return { source: 'unavailable', reason: `FINISH_${finishKind.toUpperCase()}` }
+  }
+  for (const block of blocks.values()) {
+    if (block.started && !block.ended) return { source: 'unavailable', reason: 'INCOMPLETE_THINKING_BLOCK' }
+  }
+
+  // 去重：有增量只取增量；没有增量才用 block-end 兜底（两者绝不相加）。
+  let value = 0
+  for (const block of blocks.values()) {
+    value += block.deltaBytes > 0 ? block.deltaBytes : (block.finalBytes ?? 0)
+  }
+  return {
+    source: 'proxy',
+    value,
+    unit: 'utf8_bytes',
+    complete: true,
+    measurementVersion: REASONING_MEASUREMENT_VERSION,
+  }
+}
+
 /**
  * provider → 协议族静态映射。
  *
@@ -319,12 +543,33 @@ export interface RouteSummary {
   attempts: number
   lastVerdict: UsageVerdict
   lastSeen: number
+  /** V0.3：该路由的 Reasoning 测量观测（usage / proxy / unavailable 计数）。 */
+  reasoning: ReasoningRouteStats
+}
+
+/** 单路由的 Reasoning 测量观测统计（供 Phase 4 的按路由能力状态使用）。 */
+export interface ReasoningRouteStats {
+  /** 可信 Usage 测量数（含显式 0）。 */
+  usage: number
+  /** Proxy 测量数（含显式 0）。 */
+  proxy: number
+  /** 其中 Proxy = 0（完整思考流且确实没有思考内容）的数量。 */
+  proxyZero: number
+  /** 不可用次数。 */
+  unavailable: number
+  /** 最近一次不可用原因（稳定机器可读串）。 */
+  lastUnavailableReason?: string
+  /** 最近一次测量的来源。 */
+  lastSource?: ReasoningSignal['source']
+  /** 最近一次测量时刻。 */
+  lastAt?: number
 }
 
 interface RouteEntry extends RouteInfo {
   attempts: number
   lastVerdict: UsageVerdict
   lastSeen: number
+  reasoning: ReasoningRouteStats
 }
 
 /** 观察到的整体规模（供 status / 测试断言有界性）。 */
@@ -522,6 +767,13 @@ export interface ObserverDeps {
   pseudonymizer: Pseudonymizer
   emit: (record: UsageRecord | ErrorAttribution) => void
   onSample?: (sample: ModelSignalSample) => void
+  /**
+   * V0.3：是否启用 Proxy 双轨采集（默认 false）。
+   *
+   * 启用后只在"可信 Usage 缺失 reasoning 字段"时，同步、局部、有界地统计可见思考
+   * 文本的 UTF-8 字节数；**不保留任何正文**。
+   */
+  reasoningProxyEnabled?: boolean
 }
 
 /**
@@ -592,14 +844,18 @@ export class Observer {
         attempts: entry.attempts,
         lastVerdict: entry.lastVerdict,
         lastSeen: entry.lastSeen,
+        reasoning: { ...entry.reasoning },
       }))
       .sort((a, b) => (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
   }
 
   /**
    * 处理一条 `session/event`。重复 `seq` 直接 return（零记录、零副作用）。
+   *
+   * `options.reasoningSignal` 只给**启动期缓冲回放**用：缓冲时思考正文已被剥离，
+   * 由 `index.ts` 在剥离前算好 Proxy 测量并通过它带进来。
    */
-  handle(sessionId: string, event: SessionEvent): void {
+  handle(sessionId: string, event: SessionEvent, options?: { reasoningSignal?: ReasoningSignal }): void {
     const envelope = asRecord(event)
     if (envelope === undefined) return
     const type = strField(envelope, 'type')
@@ -649,11 +905,11 @@ export class Observer {
         return
       }
       case 'assistant/message': {
-        this.#onAttempt(state, sessionKey, type, seq, time, data)
+        this.#onAttempt(state, sessionKey, type, seq, time, data, options?.reasoningSignal)
         return
       }
       case 'assistant/attempt': {
-        this.#onAttempt(state, sessionKey, type, seq, time, data)
+        this.#onAttempt(state, sessionKey, type, seq, time, data, options?.reasoningSignal)
         return
       }
       case 'llm/retry': {
@@ -762,6 +1018,7 @@ export class Observer {
     seq: number,
     time: number,
     data: Record<string, unknown>,
+    precomputedSignal?: ReasoningSignal,
   ): void {
     const turn = numField(data, 'turn')
     const step = numField(data, 'step')
@@ -776,6 +1033,8 @@ export class Observer {
     const usage = messageUsage ?? scan.usage
     const interrupted = data.interrupted === true ? true : undefined
     const failure = readAttemptFailure(data)
+    // V0.3：以可信 Usage 为先（显式 0 有效），缺失且 Proxy 已开启时才本地计数。
+    const reasoningSignal = precomputedSignal ?? this.#reasoningSignalOf(usage, data.stream)
 
     // retryIndex / afterFailureCode 来自"刚发生的 llm/retry"；失败信息被下一条消费一次。
     const retry = state.retry.get(key)
@@ -805,8 +1064,31 @@ export class Observer {
     })
     state.attemptByTurn.set(turn, { step, seq })
     this.#trackRoute(route, record.t, record.verdict)
+    this.#trackReasoning(route, reasoningSignal, time)
     this.#deps.emit(record)
-    this.#emitSample(state, sessionKey, seq, time, step, attempt, record)
+    this.#emitSample(state, sessionKey, seq, time, step, attempt, record, reasoningSignal)
+  }
+
+  /**
+   * 选择本次 attempt 的 Reasoning 测量（V0.3 双轨）。
+   *
+   * 优先级：**可信 Usage 的 `reasoningTokens`（显式 0 有效）→ Proxy（已开启时）
+   * → unavailable**。Usage 缺这个字段不代表"0"，所以绝不用 output 冒充。
+   */
+  #reasoningSignalOf(usage: UsageBuckets | undefined, stream: unknown): ReasoningSignal {
+    const reasoningTokens = usage?.reasoningTokens
+    if (typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens) && reasoningTokens >= 0) {
+      return {
+        source: 'usage',
+        value: reasoningTokens,
+        unit: 'tokens',
+        measurementVersion: REASONING_MEASUREMENT_VERSION,
+      }
+    }
+    if (this.#deps.reasoningProxyEnabled !== true) {
+      return { source: 'unavailable', reason: 'PROXY_DISABLED' }
+    }
+    return proxySignalFromStream(stream)
   }
 
 /**
@@ -828,6 +1110,7 @@ export class Observer {
     step: number,
     attempt: number,
     record: UsageRecord,
+    reasoningSignal?: ReasoningSignal,
   ): void {
     const sink = this.#deps.onSample
     if (sink === undefined) return
@@ -844,10 +1127,18 @@ export class Observer {
         contextBucket: contextBucketOf(buckets?.inputTokens),
         phase,
       },
-      ...(buckets?.reasoningTokens === undefined ? {} : { reasoningTokens: buckets.reasoningTokens }),
       ...(buckets?.outputTokens === undefined ? {} : { outputTokens: buckets.outputTokens }),
       ...(header?.explicitMaxTokens === undefined ? {} : { explicitMaxTokens: header.explicitMaxTokens }),
       ...(record.finishReason === undefined ? {} : { finishReason: record.finishReason }),
+    }
+    // V0.3：只有 usage / proxy 才写测量；unavailable 的样本不带测量（不伪造、不回落 0）。
+    if (reasoningSignal !== undefined && reasoningSignal.source !== 'unavailable') {
+      sample.measurement = {
+        source: reasoningSignal.source,
+        unit: reasoningSignal.unit,
+        value: reasoningSignal.value,
+        measurementVersion: reasoningSignal.measurementVersion,
+      }
     }
     const excludeReason = excludeReasonOf(record, buckets)
     if (excludeReason !== undefined) sample.excludeReason = excludeReason
@@ -903,12 +1194,31 @@ export class Observer {
         attempts: 0,
         lastVerdict: 'no-usage',
         lastSeen: 0,
+        reasoning: { usage: 0, proxy: 0, proxyZero: 0, unavailable: 0 },
       }
       this.#routes.set(route.routeKey, entry)
     }
     entry.attempts += 1
     entry.lastVerdict = verdict
     entry.lastSeen = t
+  }
+
+  /** 维护单路由的 Reasoning 测量观测计数（Phase 4 按路由能力状态用）。 */
+  #trackReasoning(route: RouteInfo, signal: ReasoningSignal, at: number): void {
+    const entry = this.#routes.get(route.routeKey)
+    if (entry === undefined) return
+    const stats = entry.reasoning
+    if (signal.source === 'usage') {
+      stats.usage += 1
+    } else if (signal.source === 'proxy') {
+      stats.proxy += 1
+      if (signal.value === 0) stats.proxyZero += 1
+    } else {
+      stats.unavailable += 1
+      stats.lastUnavailableReason = signal.reason
+    }
+    stats.lastSource = signal.source
+    stats.lastAt = at
   }
 
   /** 淘汰最久未见过的 route 统计。 */

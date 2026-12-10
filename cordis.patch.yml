@@ -27,3 +27,6 @@
         goRemainingPercent: 100
         # 本机 DSH 命令不携带可校验的发起者身份，所以默认停用一次性授权。
         unlockOperatorVerified: false
+        # V0.3：Proxy 双轨采集默认关闭。开启后只做有界 UTF-8 字节计数，
+        # 不保存/缓存/哈希/外发任何思考正文。
+        reasoningProxyEnabled: false
