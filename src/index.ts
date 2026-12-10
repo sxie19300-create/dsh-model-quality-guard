@@ -24,6 +24,8 @@ import {
   proxySignalFromStream,
   REASONING_MEASUREMENT_VERSION,
   type ReasoningSignal,
+  type ReasoningRouteStats,
+  type RouteSummary,
 } from './observe.ts'
 import { Pseudonymizer, setHashKey } from './redact.ts'
 import { Trajectory, emptyTrajectorySummary } from './trajectory.ts'
@@ -61,6 +63,64 @@ import type {
   ToolSignal,
   UsageRecord,
 } from './types.ts'
+
+/** 一条路由的字段可用性状态（V0.3）。 */
+export type CapabilityState = 'available' | 'missing' | 'not-observed' | 'disabled'
+
+/** 按路由的能力状态行（供 `/mqg status` 与 `mqg_status` 共用）。 */
+export interface RouteCapabilityRow {
+  routeKey: string
+  provider: string
+  model: string
+  /** 可信 Usage 的 reasoning 字段。 */
+  usage: CapabilityState
+  /** Proxy 轨道（关闭 / 已确认可用 / 当前缺失 / 尚无观测）。 */
+  proxy: CapabilityState
+  /** Provider 请求 ID（只在失败路径上观测到过）。 */
+  providerRequestId: CapabilityState
+  /** 原始计数（只含计数，不含任何 ID/正文）。 */
+  reasoning: ReasoningRouteStats
+}
+
+/** 单路由能力状态推导（只报"字段可用性"，不暴露请求 ID 或正文）。 */
+export function capabilityRowsOf(routes: readonly RouteSummary[], proxyEnabled: boolean): RouteCapabilityRow[] {
+  return routes.map((route) => {
+    const stats = route.reasoning
+    const usage: CapabilityState =
+      stats.usage > 0 ? 'available' : route.attempts > 0 ? 'missing' : 'not-observed'
+    const proxy: CapabilityState = !proxyEnabled
+      ? 'disabled'
+      : stats.proxy > 0
+        ? 'available'
+        : route.attempts > 0
+          ? 'missing'
+          : 'not-observed'
+    const providerRequestId: CapabilityState =
+      route.capability.providerRequestIdObservations > 0 ? 'available' : 'not-observed'
+    return {
+      routeKey: route.routeKey,
+      provider: route.provider,
+      model: route.model,
+      usage,
+      proxy,
+      providerRequestId,
+      reasoning: { ...stats },
+    }
+  })
+}
+
+/** 把逐路由状态聚合成一行摘要（available > missing > not-observed > disabled）。 */
+export function capabilitySummary(
+  rows: readonly RouteCapabilityRow[],
+  field: 'usage' | 'proxy' | 'providerRequestId',
+): CapabilityState {
+  if (rows.length === 0) return 'not-observed'
+  const states = rows.map((row) => row[field])
+  if (states.includes('available')) return 'available'
+  if (states.includes('missing')) return 'missing'
+  if (states.every((state) => state === 'disabled')) return 'disabled'
+  return 'not-observed'
+}
 
 /** 插件名（Cordis 用它做注册标识）。 */
 export const name = 'dsh-model-quality-guard'
@@ -1311,13 +1371,27 @@ export class QualityGuard {
       )
     }
     lines.push('capabilities:')
-    lines.push('  rawUsage: unavailable')
-    lines.push('  reasoningField: never-populated-by-adapters')
-    lines.push('  providerRequestId: failure-path-only')
+    // V0.3：不再写死"unavailable / never-populated"——按路由的真实观测报告
+    // "尚无观测 / 已确认可用 / 当前缺失 / 已禁用"，且只报字段可用性。
+    const capabilityRows = capabilityRowsOf(routes, this.#config.reasoningProxyEnabled)
+    lines.push('  rawUsage: not-observed（宿主持久化层没有 Provider 原始 usage 通道；缺失 ≠ 0）')
+    lines.push(`  reasoningField: ${capabilitySummary(capabilityRows, 'usage')}`)
+    lines.push(`  proxyField: ${capabilitySummary(capabilityRows, 'proxy')}`)
+    lines.push(`  providerRequestId: ${capabilitySummary(capabilityRows, 'providerRequestId')}`)
     lines.push(`  goChannel: ${this.#goChannelText()}`)
     lines.push('  schemaValidation: invalid-args-code-only')
     lines.push('  parentAgentLink: unavailable')
     lines.push('  userIntentSignal: unavailable')
+    if (capabilityRows.length === 0) {
+      lines.push('  perRoute: none（尚无观测）')
+    } else {
+      lines.push('  perRoute:')
+      for (const row of capabilityRows) {
+        lines.push(
+          `    · ${row.routeKey.slice(0, 12)} usage=${row.usage} proxy=${row.proxy} requestId=${row.providerRequestId}`,
+        )
+      }
+    }
     // ---- Step 2：工具轨迹与循环检测 ----
     const trajectory = this.#trajectory?.summary() ?? emptyTrajectorySummary()
     lines.push('trajectory:')
@@ -1441,9 +1515,16 @@ export class QualityGuard {
         behavior: 'no-auto-start / no-model-tool-call / no-private-storage / no-composite-score',
       },
       capabilities: {
-        rawUsage: 'unavailable',
-        reasoningField: 'never-populated-by-adapters',
-        providerRequestId: 'failure-path-only',
+        // V0.3：按路由的真实观测；rawUsage 在宿主持久化层没有通道，永远 not-observed。
+        rawUsage: 'not-observed',
+        providerRawUsage: 'not-observed',
+        reasoningField: capabilitySummary(capabilityRowsOf(routes, this.#config.reasoningProxyEnabled), 'usage'),
+        proxyField: capabilitySummary(capabilityRowsOf(routes, this.#config.reasoningProxyEnabled), 'proxy'),
+        providerRequestId: capabilitySummary(
+          capabilityRowsOf(routes, this.#config.reasoningProxyEnabled),
+          'providerRequestId',
+        ),
+        perRoute: capabilityRowsOf(routes, this.#config.reasoningProxyEnabled),
         goChannel: this.#goChannelText(),
         schemaValidation: 'invalid-args-code-only',
         parentAgentLink: 'unavailable',

@@ -112,6 +112,7 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `unlockOperatorVerified` | `false` | 本机命令不携带可校验发起者，默认 `/mqg unlock` 一律拒绝 |
+| `reasoningProxyEnabled` | `false` | **V0.3 可选 Proxy 轨道**：只做有界 UTF-8 字节计数，绝不保存/缓存/哈希/外发思考正文 |
 | `debugForceDegradedProviders` | `[]` | **仅验收用**，把指定 provider 当 DEGRADED。只会让门禁更严，不会放宽 |
 
 ---
@@ -184,7 +185,8 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
   `HMAC-SHA256(hashKey, kind + '\0' + raw)` 的截断串，**不可逆**
 - `hashKey` 是 32 字节随机，只存在 `state.jsonl` 的第一条 `meta` 记录里
 - **绝不落盘**：Prompt 正文、reasoning 原文、工具参数/结果正文、模型答卷、自由文本错误、密钥、凭据头、带凭据或查询串的 URL
-- 只读 `usage` / `finish` 两类 stream chunk；`text-chunks` / `reasoning-chunks` / `*-delta` 的内容字段**不访问**
+- 默认只读 `usage` / `finish` 两类 stream chunk；`text-chunks` / `reasoning-chunks` / `*-delta` 的内容字段**不访问**
+- **V0.3 Proxy 例外**：仅当 `reasoningProxyEnabled: true` 时，在同一个 `session/event` 处理内同步统计可见思考文本的 UTF-8 字节数（有界、不排队、不缓存）；启动缓冲进入前已剥离思考正文，缓冲内不存在正文
 
 ---
 
@@ -194,7 +196,7 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
 |---|---|---|
 | UNKNOWN | HEALTHY | 首轮有效 L1 PASS（建立初始基准） |
 | UNKNOWN / HEALTHY | SUSPECT | L1 FAIL，或有效 `MODEL_SIGNAL` |
-| SUSPECT | HEALTHY | 连续两轮有效 L1 PASS 且触发异常已消失 |
+| SUSPECT | HEALTHY | 连续两轮有效 L1 PASS，且（有待清除 L0 信号时）该信号已被**同一规则 + 可比分组 + 新鲜 NORMAL 证据**清除；仅由 L1 失败进入的 SUSPECT 不需要 `l0SignalCleared` |
 | SUSPECT | DEGRADED | L2/L3 全部配对有效且达确认标准 |
 | DEGRADED | RECOVERING | 用户授权的 L3 恢复轮满足恢复标准 |
 | RECOVERING | HEALTHY | 后续连续两轮 L1 PASS |
@@ -246,9 +248,9 @@ L3 恢复需要官方 ≥10/12 且 `b ≤ 1`。
 
 | 能力 | 本机结论 | 影响 |
 |---|---|---|
-| `rawUsage` | **不可得**，适配器只映射 4 个字段后丢弃原始 JSON | 只能做归一化内部一致性校验 |
-| `reasoningField` | **两个内建适配器都不赋值** `reasoningTokens` | reasoning 比例规则**算法真实现但运行时不可触发**，诚实报 `NO_REASONING_FIELD`；截断规则可用 |
-| `providerRequestId` | **仅失败路径**从响应头取 | 成功请求无法与权威账单对账，只报"计数异常/计费待核对" |
+| `rawUsage` | **本机不可得**（宿主持久化层无 Provider 原始 usage 通道）→ 按路由恒为 `not-observed` | 只能做归一化内部一致性校验（缺失 ≠ 0） |
+| `reasoningField` / `proxyField` | **按路由实际观测**：`available` / `missing` / `not-observed`（Proxy 另有 `disabled`） | Usage 轨道缺字段时诚实报缺失；Proxy 只在显式开启后可用；截断规则可用 |
+| `providerRequestId` | **仅失败路径**从响应头取（按路由观测为 `available` / `not-observed`） | 成功请求无法与权威账单对账，只报"计数异常/计费待核对" |
 | `goChannel` | 按被动观测报告 | `observed` / `not-observed`（绝不主动探测） |
 | `schemaValidation` | 只有 `defineTool` 工具抛 `INVALID_ARGS` | 该循环规则只对这类工具计数，MCP/raw 工具不纳入 |
 | `parentAgentLink` | **不可用**：`session/event` 不携带 agent，`exec.parent` 是不透明 token | 按 session 隔离（父子天然不同 session），但无法证明父子关系 |

@@ -203,6 +203,8 @@ export interface UsageRecord {
   interrupted?: true
   usageSource: UsageSource
   normalized?: UsageBuckets
+  /** V0.3：同一 attempt 的顶层 / 流内 usage 口径冲突字段（逗号分隔）。 */
+  usageConflict?: string
   latencyMs?: number
   errorClass?: string
   errorStatus?: number

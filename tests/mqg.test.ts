@@ -414,7 +414,7 @@ test('19. 真机契约形状：命令用 handler、工具用 output+execute（ha
     const value = await tool.execute({}, {})
     assert.equal(value.operator, 'unverified')
     assert.equal(value.authorization, 'none')
-    assert.equal(value.capabilities?.rawUsage, 'unavailable')
+    assert.equal(value.capabilities?.rawUsage, 'not-observed')
     assert.deepEqual(tool.output.render({}, value), [{ type: 'text', text: JSON.stringify(value, null, 2) }])
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})

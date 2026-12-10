@@ -30,7 +30,7 @@ is degraded, a fail-closed gate can demand a one-shot human authorization before
 | Step | Capability | Code |
 | --- | --- | --- |
 | 1 | Passive observation of attempt usage from `session/event`; redacted JSONL telemetry; `/mqg status` and the read-only `mqg_status` tool | `src/observe.ts`, `src/state.ts`, `src/redact.ts`, `src/index.ts` |
-| L0 | Model-quality signal: reasoning-token ratio against a historical baseline plus a truncation rate (honestly reports `NO_REASONING_FIELD` when the host never populates it) | `src/modelsignal.ts` |
+| L0 | Model-quality signal: six-dimension grouping (route/thinking/context/phase + source/measurementVersion), four-class verdicts (`ANOMALOUS`/`NORMAL`/`INCONCLUSIVE`/`UNAVAILABLE`), truncation triage (configured cap / anomalous / unattributed), baseline promotion freeze, and dual usage/proxy tracks (proxy is opt-in, bounded UTF-8 counting only) | `src/modelsignal.ts`, `src/observe.ts` |
 | 2 | Coding tool trajectory: `tool/call` → `tool/result` pairing, family/mutating/args digest/target digest, `CALL_ABANDONED`, 4 loop rules + 3 exclusions + capability-gap reporting | `src/trajectory.ts` |
 | 3 | Capability state machine (`UNKNOWN`/`HEALTHY`/`SUSPECT`/`DEGRADED`/`RECOVERING`) with replay from `state.jsonl`, and a joint budget ledger (reserve → execute → settle) in `audit.jsonl` | `src/statemachine.ts`, `src/ledger.ts` |
 | 4 | Degraded-only high-risk gate: fail-closed tool classification, one-shot authorization, denial identity the model can see | `src/gate.ts` |
@@ -56,6 +56,11 @@ Two layers, deliberately separated:
 - **Whitelist projection only.** Prompt text, reasoning text, tool-argument bodies and free-text
   error messages are never written. Records carry literal provider/model names, structured error
   codes and digests — nothing else.
+- **Proxy counting without the text (V0.3, opt-in).** With `reasoningProxyEnabled: true` the plugin
+  may count the **UTF-8 byte length** of visible thinking fragments when trusted usage lacks a
+  reasoning field. The count is computed synchronously inside one event handler; text is never
+  stored, cached, summarized, hashed or emitted, and the startup buffer strips thinking bodies
+  before caching events. Incomplete/unknown streams report `unavailable`, never `0`.
 - **Bounded, append-only storage.** JSONL files are created `0600` in a `0700` directory, written
   through a cross-process lock with tail-line repair; queues, windows and session maps are bounded.
 - **The gate is DEGRADED-only and opt-in by evidence.** It stays out of the way unless the route is
@@ -103,6 +108,7 @@ below and numeric values are clamped to their range.
 | `allowExtraUsage` | `false` | Allow spending beyond the routine budget |
 | `allowPaidFallback` | `false` | Allow falling back to paid official routes |
 | `unlockOperatorVerified` | `false` | Required for `/mqg unlock` to grant anything |
+| `reasoningProxyEnabled` | `false` | Opt-in proxy track: bounded UTF-8 byte counting of visible thinking text; never stores text |
 | `officialInputUSDPerMTok` | `0` | `0` → use the built-in price table |
 | `officialOutputUSDPerMTok` | `0` | `0` → use the built-in price table |
 | `cnyPerUsd` | `7.2` | FX rate used only to convert the built-in CNY prices |

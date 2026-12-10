@@ -376,6 +376,58 @@ function scanStream(stream: unknown): StreamScan {
 }
 
 /* ------------------------------------------------------------------ *
+ * V0.3 · 同一 attempt 的顶层 / 流内 usage 合并
+ * ------------------------------------------------------------------ */
+
+/** 参与"同一统计口径"比较的 usage 字段（顺序稳定，便于诊断串可读）。 */
+const USAGE_FIELDS = [
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'cacheReadTokens',
+  'cacheWriteTokens',
+  'reasoningTokens',
+] as const
+
+/** `mergeUsage()` 的结果。 */
+export interface MergedUsage {
+  usage?: UsageBuckets
+  /** 顶层与流内快照冲突的字段（逗号分隔的稳定串）；无冲突时省略。 */
+  conflict?: string
+}
+
+/**
+ * 合并同一 attempt 的顶层 `data.usage` 与流内 usage 快照（V0.3）。
+ *
+ * 规则：
+ * 1. **顶层显式 `0` 永远保留**（`0 !== undefined`，绝不会被流内值覆盖）；
+ * 2. 只有同一统计口径（共享字段的值全相等）时，才用流内快照**补足**顶层缺失的
+ *    `reasoningTokens`；其余账面字段以顶层为准（顶层是该 attempt 的权威结算值）；
+ * 3. 共享字段冲突 → 保留顶层可确认的账面字段 + 冲突诊断，**绝不**把流内 reasoning
+ *    当作有效样本；
+ * 4. 流内快照本身是 last-wins（`scanStream()` 只取末条），这里**不做任何求和**。
+ */
+export function mergeUsage(
+  messageUsage: UsageBuckets | undefined,
+  streamUsage: UsageBuckets | undefined,
+): MergedUsage {
+  if (messageUsage === undefined) return streamUsage === undefined ? {} : { usage: streamUsage }
+  if (streamUsage === undefined) return { usage: messageUsage }
+  const conflicts: string[] = []
+  for (const field of USAGE_FIELDS) {
+    const top = messageUsage[field]
+    const inner = streamUsage[field]
+    if (top !== undefined && inner !== undefined && top !== inner) conflicts.push(field)
+  }
+  if (conflicts.length > 0) return { usage: messageUsage, conflict: conflicts.join(',') }
+  const merged: UsageBuckets = { ...messageUsage }
+  if (merged.reasoningTokens === undefined && streamUsage.reasoningTokens !== undefined) {
+    merged.reasoningTokens = streamUsage.reasoningTokens
+  }
+  return { usage: merged }
+}
+
+/* ------------------------------------------------------------------ *
  * 有界集合 / 有界队列
  * ------------------------------------------------------------------ */
 
@@ -545,6 +597,14 @@ export interface RouteSummary {
   lastSeen: number
   /** V0.3：该路由的 Reasoning 测量观测（usage / proxy / unavailable 计数）。 */
   reasoning: ReasoningRouteStats
+  /** V0.3：按路由的能力观测（只记"是否见过"，不存任何请求 ID 或正文）。 */
+  capability: RouteCapabilityStats
+}
+
+/** 单路由的能力观测计数（Phase 4 的按路由能力状态用）。 */
+export interface RouteCapabilityStats {
+  /** 观测到带 `requestId` 的失败尝试次数（只计数，不保存 ID）。 */
+  providerRequestIdObservations: number
 }
 
 /** 单路由的 Reasoning 测量观测统计（供 Phase 4 的按路由能力状态使用）。 */
@@ -570,6 +630,7 @@ interface RouteEntry extends RouteInfo {
   lastVerdict: UsageVerdict
   lastSeen: number
   reasoning: ReasoningRouteStats
+  capability: RouteCapabilityStats
 }
 
 /** 观察到的整体规模（供 status / 测试断言有界性）。 */
@@ -598,6 +659,8 @@ export interface ProjectUsageInput {
   attempt: number
   usageSource: UsageSource
   usage?: UsageBuckets
+  /** 顶层与流内 usage 冲突的字段（非空 → 该 attempt 不作为有效 Reasoning 样本）。 */
+  usageConflict?: string
   finishReason?: string
   interrupted?: true
   latencyMs?: number
@@ -620,11 +683,16 @@ function hasNegative(buckets: UsageBuckets): boolean {
  */
 export function computeChecks(
   buckets: UsageBuckets | undefined,
-  flags: { errorClass?: string; interrupted?: true },
+  flags: { errorClass?: string; interrupted?: true; usageConflict?: string },
 ): string[] {
   const checks = new Set<string>()
   // 本机事实：适配器丢掉了 raw usage，无法回溯原始响应（§2.2-9）。
   checks.add('RAW_USAGE_UNAVAILABLE')
+  // V0.3：同一 attempt 的顶层与流内用法口径冲突（保留账面字段，但该 attempt 的
+  // reasoning 不能当有效样本）。
+  if (flags.usageConflict !== undefined && flags.usageConflict.length > 0) {
+    checks.add('USAGE_SCOPE_CONFLICT')
+  }
   if (buckets !== undefined) {
     if (hasNegative(buckets)) checks.add('NEGATIVE_VALUE')
     if (
@@ -694,6 +762,8 @@ export function computeVerdict(usageSource: UsageSource, checks: readonly string
     return 'disagrees'
   }
   if (checks.includes('TOTAL_UNVERIFIED')) return 'unverifiable'
+  // V0.3：顶层/流内口径冲突 → 账面字段保留，但整体不可核验（不是 consistent）。
+  if (checks.includes('USAGE_SCOPE_CONFLICT')) return 'unverifiable'
   return 'consistent'
 }
 
@@ -709,11 +779,17 @@ export function projectUsageRecord(input: ProjectUsageInput): UsageRecord {
   const checks = computeChecks(buckets, {
     ...(errorClass !== undefined ? { errorClass } : {}),
     ...(interrupted === true ? { interrupted } : {}),
+    ...(input.usageConflict === undefined ? {} : { usageConflict: input.usageConflict }),
   })
   const verdict = computeVerdict(input.usageSource, checks)
   const outputTokens = buckets?.outputTokens
   const countsAsCapabilitySample =
-    input.usageSource !== 'none' && errorClass === undefined && interrupted !== true && outputTokens !== undefined && outputTokens > 0
+    input.usageSource !== 'none' &&
+    errorClass === undefined &&
+    interrupted !== true &&
+    input.usageConflict === undefined &&
+    outputTokens !== undefined &&
+    outputTokens > 0
 
   const record: UsageRecord = {
     kind: 'usage',
@@ -740,6 +816,7 @@ export function projectUsageRecord(input: ProjectUsageInput): UsageRecord {
   // provider / model 是字面量（非密钥），已知才写。
   if (route.provider !== 'unknown') record.provider = route.provider
   if (route.model.length > 0) record.model = route.model
+  if (input.usageConflict !== undefined) record.usageConflict = input.usageConflict
   if (input.finishReason !== undefined) record.finishReason = input.finishReason
   if (interrupted === true) record.interrupted = true
   if (buckets !== undefined) record.normalized = buckets
@@ -845,6 +922,7 @@ export class Observer {
         lastVerdict: entry.lastVerdict,
         lastSeen: entry.lastSeen,
         reasoning: { ...entry.reasoning },
+        capability: { ...entry.capability },
       }))
       .sort((a, b) => (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
   }
@@ -1029,12 +1107,17 @@ export class Observer {
 
     const scan = scanStream(data.stream)
     const messageUsage = eventType === 'assistant/message' ? readUsageBuckets(data.usage) : undefined
-    const usageSource: UsageSource = messageUsage !== undefined ? 'message' : scan.usage !== undefined ? 'stream' : 'none'
-    const usage = messageUsage ?? scan.usage
+    // V0.3：不再用 `messageUsage ?? scan.usage` 遮住缺失字段——同 attempt 同口径时才用
+    // 流内快照补 reasoningTokens；冲突则保留账面字段并留诊断。
+    const merged = mergeUsage(messageUsage, scan.usage)
+    const usageSource: UsageSource =
+      merged.usage === undefined ? 'none' : messageUsage !== undefined ? 'message' : 'stream'
+    const usage = merged.usage
     const interrupted = data.interrupted === true ? true : undefined
     const failure = readAttemptFailure(data)
-    // V0.3：以可信 Usage 为先（显式 0 有效），缺失且 Proxy 已开启时才本地计数。
-    const reasoningSignal = precomputedSignal ?? this.#reasoningSignalOf(usage, data.stream)
+    // V0.3：以可信 Usage 为先（显式 0 有效），缺失且 Proxy 已开启时才本地计数；
+    // 口径冲突的 attempt 不作为有效 Reasoning 样本。
+    const reasoningSignal = precomputedSignal ?? this.#reasoningSignalOf(usage, data.stream, merged.conflict)
 
     // retryIndex / afterFailureCode 来自"刚发生的 llm/retry"；失败信息被下一条消费一次。
     const retry = state.retry.get(key)
@@ -1055,6 +1138,7 @@ export class Observer {
       attempt,
       usageSource,
       ...(usage !== undefined ? { usage } : {}),
+      ...(merged.conflict === undefined ? {} : { usageConflict: merged.conflict }),
       ...(scan.finishReason !== undefined ? { finishReason: scan.finishReason } : {}),
       ...(interrupted === true ? { interrupted } : {}),
       ...(startedAt !== undefined ? { latencyMs: Math.max(0, time - startedAt) } : {}),
@@ -1065,6 +1149,7 @@ export class Observer {
     state.attemptByTurn.set(turn, { step, seq })
     this.#trackRoute(route, record.t, record.verdict)
     this.#trackReasoning(route, reasoningSignal, time)
+    this.#trackCapability(route, record)
     this.#deps.emit(record)
     this.#emitSample(state, sessionKey, seq, time, step, attempt, record, reasoningSignal)
   }
@@ -1075,7 +1160,8 @@ export class Observer {
    * 优先级：**可信 Usage 的 `reasoningTokens`（显式 0 有效）→ Proxy（已开启时）
    * → unavailable**。Usage 缺这个字段不代表"0"，所以绝不用 output 冒充。
    */
-  #reasoningSignalOf(usage: UsageBuckets | undefined, stream: unknown): ReasoningSignal {
+  #reasoningSignalOf(usage: UsageBuckets | undefined, stream: unknown, conflict?: string): ReasoningSignal {
+    if (conflict !== undefined) return { source: 'unavailable', reason: 'USAGE_SCOPE_CONFLICT' }
     const reasoningTokens = usage?.reasoningTokens
     if (typeof reasoningTokens === 'number' && Number.isFinite(reasoningTokens) && reasoningTokens >= 0) {
       return {
@@ -1195,6 +1281,7 @@ export class Observer {
         lastVerdict: 'no-usage',
         lastSeen: 0,
         reasoning: { usage: 0, proxy: 0, proxyZero: 0, unavailable: 0 },
+        capability: { providerRequestIdObservations: 0 },
       }
       this.#routes.set(route.routeKey, entry)
     }
@@ -1219,6 +1306,13 @@ export class Observer {
     }
     stats.lastSource = signal.source
     stats.lastAt = at
+  }
+
+  /** 维护单路由能力观测（只记"见过/没见过"，不保存 ID 或正文）。 */
+  #trackCapability(route: RouteInfo, record: UsageRecord): void {
+    const entry = this.#routes.get(route.routeKey)
+    if (entry === undefined) return
+    if (record.requestId !== undefined) entry.capability.providerRequestIdObservations += 1
   }
 
   /** 淘汰最久未见过的 route 统计。 */
