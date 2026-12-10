@@ -1,231 +1,202 @@
-# MQG V1 · L0 模型信号规格（规格 §二-4，Step 1 遗漏项补齐）
+# MQG V0.3 · L0 模型信号规格（`src/modelsignal.ts`）
+
+本文件是 `SPEC-L0-MODELSIGNAL.md` 的 V0.3 版本：在 V1 的判定算法上补齐
+**六维分组、四分类结论、截断三分类、基准晋升门禁与真实恢复链路**。V1 的历史
+测试（`tests/modelsignal.test.ts`）保留，语义变化处已按 V0.3 更新并加注。
 
 ## 0. 边界
 
-工作目录 `<repo>`。
+- 本模块**纯内存、有界、不发请求、不碰正文**；只接收调用方算好的结构（分组键、
+  计数、finish reason、排除原因）。
+- 真实采集在 `src/observe.ts`；接线（状态机联动、审计）在 `src/index.ts`。
+  Phase 3 起 `observe.ts` 才会给出 Proxy 测量；Phase 1 只用 Usage 测量验证算法。
 
-**主代理正在改 `src/index.ts`；别的 agent 在改 `src/gate.ts`、`src/probe.ts`。**
+## 1. 分组键
 
-- ✅ **你只允许**：新建 `src/modelsignal.ts`、新建 `tests/modelsignal.test.ts`
-- ❌ 不改任何已有文件（`index.ts`/`types.ts`/`state.ts`/`observe.ts`/`trajectory.ts`/`statemachine.ts`/`ledger.ts`/`probe.ts`/`gate.ts`/`README.md`/`package.json`/`tsconfig*.json`）
-- ❌ 不 git commit、不装包、不联网
-
-所有类型定义在 `src/modelsignal.ts` 内并导出。主代理负责接线。
-
-## 1. 规格原文（必须逐条实现）
-
-> 4. 模型信号。按同一 routeKey、thinking 模式、粗粒度上下文长度和任务阶段分组。同组至少 20 条干净的历史样本且 reasoning 中位数 ≥128 token，才开启比例规则。用不含当前评估窗口的历史基准。对最近 5 个有效样本，至少 3 个为明确的 0 或低于中位数 30%，或至少 3 个高于中位数 300%，才发出 MODEL_SIGNAL。缺失值不算 0，高低两组不凑数。最近 10 个可比请求至少 3 个异常截断时，若证据指向输出上限或配置，走配置诊断，否则产生 MODEL_SIGNAL。普通短答、取消、限流、网络或凭据故障、已知预算截断、计数错误及路由不可比从相关能力窗口排除。
->
-> 仅 HEALTHY 时吸收通过异常筛选的样本。算法和保留窗口均要有界。
-
-## 2. 本机关键事实（决定实现取舍）
-
-- `TokenUsage.reasoningTokens` 在本机**两个内建适配器都从不赋值**（Step 0 已核实：DeepSeek 走 Anthropic 形状只映射 4 字段；pi-ai 把 reasoning 折进 output）。
-- 因此**reasoning 比例规则在本机永远无法触发**。你必须：
-  1. 如实实现该规则（用合成数据测试，证明算法正确）；
-  2. 提供 `reasoningSignalAvailable` 标志，本机运行时为 `false`，并给出原因 `NO_REASONING_FIELD`；
-  3. **不要**用 `outputTokens` 冒充 reasoning（那会变成编造信号）。
-- 截断规则**本机可用**（`finishReason === 'max-tokens'` 可得）。
-
-## 3. 实现
-
-### 3.1 分组键
+### 1.1 四维可比键（截断规则沿用）
 
 ```ts
-export interface SampleGroupKey {
-  routeKey: string
-  /** thinking 模式：'off' | 'low' | 'medium' | 'high' | 'max' | 'default' */
-  thinking: string
-  /** 粗粒度上下文长度桶：'0-8k' | '8k-32k' | '32k-128k' | '128k+' */
-  contextBucket: string
-  /** 任务阶段：'first-step' | 'mid-turn' | 'tool-followup' */
-  phase: string
-}
-export function groupKeyOf(input: SampleGroupKey): string   // 稳定 join，'\0' 分隔
-export function contextBucketOf(inputTokens: number | undefined): string
+export interface SampleGroupKey { routeKey; thinking; contextBucket; phase }
+export function groupKeyOf(input): string          // '\0' 分隔
+export function contextBucketOf(inputTokens?: number): string
 ```
-- `contextBucketOf(undefined)` → `'unknown'`（**缺失不归入任何已知桶**，不当作 0）。
-- 阶段判定由调用方传入（主代理会从 `step` 与是否存在前置 tool 结果推断）；本模块只接收字符串。
 
-### 3.2 样本与排除
+- `contextBucketOf(undefined)` → `'unknown'`：缺失不归入任何已知桶，也不当 0。
+- 四维键同时是**存储环**的键：样本按到达顺序保存在有界环里，Reasoning 与截断两条
+  规则各自按"过滤 → 切分"读取同一个环（见 §3）。
+
+### 1.2 六维 Reasoning 键
 
 ```ts
+export interface ReasoningGroupKey extends SampleGroupKey {
+  source: 'usage' | 'proxy'
+  measurementVersion: number
+}
+export function reasoningGroupKeyOf(input): string
+```
+
+- 完全相同的一次请求，Usage 上报服务端 token、Proxy 上报本地 UTF-8 字节数：量纲不同，
+  **必须分轨建基线**；不同 `measurementVersion` 同样不可混。
+- `status().readyGroups`、`SignalEvidence.baselineSamples`、`computeVerdict` 的内部判定
+  **都只数"同源 + 同版本 + 可晋升 + 未过期"的有效样本**。
+
+### 1.3 测量与样本
+
+```ts
+export interface ReasoningMeasurement {
+  source: 'usage' | 'proxy'
+  unit: 'tokens' | 'utf8_bytes'
+  value: number            // 有限、非负
+  measurementVersion: number   // 正整数，默认 1
+}
+
 export interface ModelSignalSample {
-  /** 唯一键（主代理用 `${session}:${seq}`），用于去重。 */
-  id: string
-  at: number
-  group: SampleGroupKey
-  /** 无可用 reasoning 字段时省略（**不能填 0**）。 */
-  reasoningTokens?: number
+  id: string; at: number; group: SampleGroupKey
+  reasoningTokens?: number          // V1 兼容：等价于 usage 测量；缺失时不赋值（≠0）
+  measurement?: ReasoningMeasurement // V0.3 显式载体（Phase 3 的 Proxy 用它）
+  measurementVersion?: number
   outputTokens?: number
-  /** 本次请求是否显式设置了输出上限（来自 EpochHeader.config.maxTokens）。 */
   explicitMaxTokens?: number
-  finishReason?: string          // 'stop'|'tool-calls'|'max-tokens'|'aborted'|'error'|...
-  /** 排除原因（由调用方判定后传入）；非空则该样本不进能力窗口。 */
-  excludeReason?:
-    | 'short-answer'        // 普通短答（outputTokens 很小且 finishReason 正常）
-    | 'cancelled'           // aborted / interrupted
-    | 'rate-limited'
-    | 'network'
-    | 'credential'
-    | 'budget-truncated'    // 已知预算截断
-    | 'usage-mismatch'      // 计数错误
-    | 'route-incomparable'
-    | 'failed-attempt'
+  finishReason?: string
+  baselineEligible?: boolean        // false = 永不晋升为健康基准
+  excludeReason?: 'short-answer' | 'cancelled' | 'rate-limited' | 'network'
+    | 'credential' | 'budget-truncated' | 'usage-mismatch' | 'route-incomparable' | 'failed-attempt'
 }
 ```
 
-### 3.3 检测器
+- **缺失 ≠ 0**：没有 reasoning 字段就不写 `reasoningTokens`；`measurementOf()` 对非法/缺失
+  一律返回 `undefined`，绝不回落成 0。
+- 单位由 source 决定：`usage → tokens`、`proxy → utf8_bytes`（不匹配即视为非法测量）。
+- `explicitMaxTokens` 只取请求方**真的显式给过**的输出上限，不用 adapterDefaults 物化值。
+
+## 2. 判定结果（四分类 + 截断三分类）
 
 ```ts
-export interface ModelSignalConfig {
-  /** 同组最少干净历史样本数（默认 20）。 */
-  minBaselineSamples: number
-  /** reasoning 中位数下限（默认 128）。 */
-  minReasoningMedian: number
-  /** 评估窗口（默认最近 5 个有效样本）。 */
-  evaluationWindow: number
-  /** 低侧阈值比例（默认 0.3，即 <30%）。 */
-  lowRatio: number
-  /** 高侧阈值比例（默认 3.0，即 >300%）。 */
-  highRatio: number
-  /** 触发所需命中数（默认 3）。 */
-  minHits: number
-  /** 截断规则窗口（默认最近 10 个可比请求）。 */
-  truncationWindow: number
-  /** 截断触发阈值（默认 3）。 */
-  truncationHits: number
-  /** 每组保留样本上限（默认 64）。 */
-  maxSamplesPerGroup: number
-  /** 全局分组上限（默认 128）。 */
-  maxGroups: number
-}
-export interface ModelSignalConfigDefaults extends ModelSignalConfig {}
-export const DEFAULT_MODEL_SIGNAL_CONFIG: ModelSignalConfig
+export type SignalClass = 'ANOMALOUS' | 'NORMAL' | 'INCONCLUSIVE' | 'UNAVAILABLE'
+```
 
-export type ModelSignalVerdict =
-  | { kind: 'none'; reason: 'insufficient-baseline' | 'no-reasoning-field' | 'within-band' | 'no-anomaly' }
-  | { kind: 'MODEL_SIGNAL'; trigger: 'REASONING_LOW' | 'REASONING_HIGH' | 'TRUNCATION'; evidence: SignalEvidence }
-  | { kind: 'CONFIG_DIAGNOSIS'; trigger: 'TRUNCATION_WITH_EXPLICIT_CAP'; evidence: SignalEvidence }
+| 分类 | 含义 | 能否触发 MODEL_SIGNAL |
+| --- | --- | --- |
+| `ANOMALOUS` | 完整近期窗口里同方向命中数达到阈值 | ✅（唯一允许的） |
+| `NORMAL` | 基准达标、窗口完整、且未命中 | ❌ |
+| `INCONCLUSIVE` | 样本不足 / 窗口不全 / 基准中位数低于下限 / 截断归因未达阈值 / 配置诊断 | ❌ |
+| `UNAVAILABLE` | 从没上报该测量、或样本全部超过回溯跨度、或没有可比样本 | ❌ |
 
-export interface SignalEvidence {
-  groupKey: string
-  baselineSamples: number
-  baselineMedian: number | null
-  windowSize: number
-  hits: number
-  /** 命中样本的 id（最多 5 个，供审计追踪，不含任何正文）。 */
-  hitIds: string[]
-  threshold?: { low?: number; high?: number }
-  truncationCount?: number
-  explicitCapCount?: number
-}
+**样本不足、窗口不全、基准低于下限、过期、源不可用、配置诊断都不是 NORMAL**，
+也绝不允许据此"清除异常"。
 
-export interface ModelSignalStatus {
-  /** reasoning 比例规则在本机是否可用（无 reasoning 字段 → false）。 */
-  reasoningSignalAvailable: boolean
-  reasoningSignalReason?: 'NO_REASONING_FIELD'
-  /** 截断规则可用性。 */
-  truncationSignalAvailable: boolean
-  groups: number
-  samples: number
-  /** 每组可用性（有多少组已建立基准）。 */
-  readyGroups: number
-  /** 因排除规则丢弃的样本计数。 */
-  excluded: Record<string, number>
-}
+截断三分类（`TruncationAssessment`）：
 
-export class ModelSignalDetector {
-  constructor(config?: Partial<ModelSignalConfig>)
-  /** 吸收一个样本；返回该样本引起的判定（可能为 none）。 */
-  observe(sample: ModelSignalSample): ModelSignalVerdict
-  /** 只查询当前判定，不吸收样本（幂等、无副作用）。 */
-  evaluate(group: SampleGroupKey, now: number): ModelSignalVerdict
-  status(): ModelSignalStatus
-  /** 清空（HMR / 重载）。 */
-  reset(): void
+| 归因 | 判定条件 | 计入"异常命中" |
+| --- | --- | --- |
+| `config` | 请求显式设了 `maxTokens` **且** `outputTokens >= maxTokens`（输出真的顶到上限） | ❌（走 `CONFIG_DIAGNOSIS`） |
+| `anomalous` | 没有显式 `maxTokens` 却 `finishReason === 'max-tokens'` | ✅ |
+| `unattributed` | 有 `maxTokens` 但输出没顶到（或输出未知），无法证明上限是原因 | ❌ |
+| `mixed` | 同一窗口里同时出现 config 与 anomalous | 仅 anomalous 计数 |
+
+> **存在 `maxTokens` 本身不足以证明配置是原因**：必须有"输出顶到上限"这条结构化证据，
+> 否则只能归入 `unattributed`。归因不明不计入异常命中。
+
+## 3. 阈值与窗口（规格默认值）
+
+| 规则 | 基准中位数下限 `minReferenceValue` | 近期窗口 `evaluationWindow` | 同方向命中 `minHits` | 偏离条件 | 基准至少 `minBaselineSamples` |
+| --- | --- | --- | --- | --- | --- |
+| Usage | `128 tokens` | `5` | `3` | `< 0.3 × 中位数` 或 `> 3.0 × 中位数` | 20 |
+| Proxy | `512 utf8_bytes` | `7` | `5` | 同上 | 20 |
+
+- **高低两组不凑数**：低侧命中与高侧命中分别与 `minHits` 比较；相等时优先
+  `REASONING_LOW`。明确的 `0` 算低侧命中。
+- 窗口里缺测量的样本**跳过**（不当作 0，也不占有效窗口名额）；有效窗口不足
+  `evaluationWindow` → `INCONCLUSIVE / window-incomplete`。
+- **过滤顺序**：先按可比性与最大回溯跨度过滤，再切分近期窗口与历史基准。
+  近期窗口 = 过滤后最后 `evaluationWindow` 条；历史基准 = 更早的样本（去重、有界）。
+  **两者不共享样本**。基线只数"有同源同版本测量且 `eligible`"的样本。
+- **最大回溯跨度** `maxLookbackMs`：默认 **7 天**（`DEFAULT_MAX_LOOKBACK_MS`），可在
+  构造器覆盖；超过跨度的样本既不进窗口也不进基准。全部过期 → `UNAVAILABLE /
+  expired-samples`（不是 NORMAL）。
+- 截断窗口 = 过滤后最后 `truncationWindow = 10` 条可比样本；窗口未填满时只能
+  `INCONCLUSIVE / window-incomplete`，不能声称 NORMAL。
+
+## 4. 基准晋升门禁（V0.3 关键）
+
+| 场景 | 行为 |
+| --- | --- |
+| 调用方传 `promotionAllowed: false`（SUSPECT/DEGRADED/RECOVERING 期间） | 样本仍进入**近期观察窗口**（窗口持续更新），但 `eligible=false`，**永不晋升为健康基准** |
+| 明显异常窗口里的命中样本 | 判定为 `ANOMALOUS` 时把命中的窗口样本标记 `eligible=false`，之后滑入历史也不计入基线 |
+| 恢复验证通过（HEALTHY/UNKNOWN） | 调用方恢复 `promotionAllowed: true`，**新样本**重新可晋升（冻结期旧样本保持排除） |
+
+- 样本有界：每组最多 `maxSamplesPerGroup = 64` 条（保留最近），全局最多
+  `maxGroups = 128` 个四维组（LRU 淘汰）。防重放：同一 `id` 只入组一次。
+- 信号去重：同一组在"同一窗口状态指纹"（组键 + trigger + hits + 窗口最后一个样本 id）
+  下只发一次 `MODEL_SIGNAL`。
+
+## 5. 恢复判定（从真实调度入口接通）
+
+`ModelSignalDetector.cleared({ rule, groupKey, since, now, source?, measurementVersion? })`
+返回 `{ cleared, reason, class? }`：
+
+- **Reasoning**：`groupKey` 是六维键（取四维基键定位存储环），必须该轨道的评估为
+  `NORMAL`，且近期窗口里的样本**全部晚于 `since`**（`since` = 信号时刻）。
+- **截断**：`groupKey` 是四维键，必须截断评估为 `NORMAL`，且截断窗口里的样本全部
+  晚于 `since`。
+- 无关分组（键不同）、旧样本、`ANOMALOUS` / `INCONCLUSIVE` / `UNAVAILABLE` 一律
+  `cleared:false`。
+
+状态机侧（`src/statemachine.ts`）：
+
+- 进入 `SUSPECT`（`recordModelSignal`）时持久化 `modelSignal = { rule, trigger, groupKey,
+  source?, measurementVersion?, at }`，并把 `passStreak/failStreak` 清零——恢复必须从
+  **信号之后**重新数两轮 L1 PASS。
+- `SUSPECT → HEALTHY` 条件：
+  - 有待清除 L0 信号（`modelSignalActive === true`）→ 连续两轮 L1 `PASS` **且**
+    `l0SignalCleared === true`（由 `scheduler.checkLevel` 调用
+    `deps.l0SignalClearedFor` 注入，该回调来自 `index.#l0SignalCleared()`）；
+  - 没有待清除 L0 信号（仅由 L1 失败进入）→ 连续两轮 L1 `PASS` 即可，**无需**构造
+    `l0SignalCleared`。
+
+## 6. 启动期配置校验（非法即拒绝）
+
+`new ModelSignalDetector(config?)` 合并默认值后调用 `validateModelSignalConfig()`，
+有 issue 即抛 `ModelSignalConfigError`（`code = 'MQG_INVALID_MODELSIGNAL_CONFIG'`，
+`issues` 为稳定机器可读串）。`index.ts` 捕获后**禁用检测器**并在 status 报
+`INVALID_CONFIG`，绝不带非法阈值静默运行。
+
+Validation 清单（Usage / Proxy **分别**校验）：
+
+- `usage.minHits <= usage.evaluationWindow`、`proxy.minHits <= proxy.evaluationWindow`
+- `maxSamplesPerGroup >= usage.minBaselineSamples + usage.evaluationWindow`
+- `maxSamplesPerGroup >= proxy.minBaselineSamples + proxy.evaluationWindow`
+- `truncation.hits <= truncation.window`
+- `0 < lowRatio < 1`（两轨各自）
+- `highRatio > 1`（两轨各自）
+- `maxGroups >= 1`、`maxSamplesPerGroup >= 1`、`maxLookbackMs` 为有限正数
+- `minReferenceValue > 0`（两轨各自）、各计数为安全正整数
+
+## 7. 状态输出
+
+`status(now?)`（`now` 默认 `Date.now()`，用于回溯跨度过滤）：
+
+```ts
+{
+  reasoningSignalAvailable, reasoningSignalReason?, truncationSignalAvailable,
+  groups, samples, readyGroups, excluded,
+  usage: { source, unit, observed, measured, groups, readyGroups, available, reason? },
+  proxy: { source, unit, observed, measured, groups, readyGroups, available, reason? },
+  truncation: { windowSize, configuredWindow }
 }
 ```
 
-### 3.4 判定算法（严格按此顺序）
+- `groups` = 保留的四维组数；`samples` = 保留样本总数；`readyGroups` = 达标六维组数。
+- `observed` 含已过期样本（"历史上报过"），`measured` 只数回溯跨度内的（"现在可用"）。
+- 本机现状：Usage 轨道 `reasoningSignalAvailable === false`（`NO_MEASUREMENT` /
+  `NO_REASONING_FIELD`），截断规则可用。
 
-对某个 group：
+## 8. 测试
 
-1. 若 `excludeReason` 非空 → 不入能力窗口（计入 `excluded[reason]`），返回 `{kind:'none', reason:'no-anomaly'}`。
-2. 把样本入组（有界：保留最近 `maxSamplesPerGroup` 条；组数超 `maxGroups` 淘汰最久未活动组）。
-3. **基准**：取"除最近 `evaluationWindow` 条有效样本之外"的历史样本（这就是"不含当前评估窗口的历史基准"）。
-   - 若基准样本数 `< minBaselineSamples` → `{kind:'none', reason:'insufficient-baseline'}`
-   - 若基准里**有 reasoning 字段的样本数 = 0** → `{kind:'none', reason:'no-reasoning-field'}`
-   - 计算**基准 reasoning 中位数**（只对 `reasoningTokens !== undefined` 的样本）。
-4. **reasoning 比例规则**：
-   - 中位数 `< minReasoningMedian` → 该规则不开启（`{kind:'none', reason:'insufficient-baseline'}` 的变体：返回 `none`，reason `'insufficient-baseline'`；不要发明新 reason）
-   - 取评估窗口内**有 reasoning 字段**的样本（缺失的**跳过，不当作 0**）。
-   - 若窗口内有效样本数 `< evaluationWindow` → 不判定（`within-band`）
-   - 低侧命中：`r === 0` 或 `r < median * lowRatio`（**明确的 0 也算低**）
-   - 高侧命中：`r > median * highRatio`
-   - 命中数 `>= minHits` → `MODEL_SIGNAL`，trigger 取命中更多的一侧（相等时优先 `REASONING_LOW`）
-   - **高低两组不凑数**：低侧命中与高侧命中**分别**计数，绝不合并到 `minHits`
-5. **截断规则**：取最近 `truncationWindow` 个**可比**样本（可比 = 无 `excludeReason` 或 excludeReason 为 `short-answer` 之外的全部排除都算不可比；简单说：`excludeReason === undefined` 才算可比）。
-   - 统计 `finishReason === 'max-tokens'` 的个数 `t`。
-   - `t < truncationHits` → `within-band`
-   - 若这些截断样本**全部**有 `explicitMaxTokens`（即请求方显式设了输出上限）→ `CONFIG_DIAGNOSIS`，trigger `TRUNCATION_WITH_EXPLICIT_CAP`
-   - 否则 → `MODEL_SIGNAL`，trigger `TRUNCATION`
-6. 优先级：**截断规则优先于 reasoning 规则**（因为截断证据更硬，且 reason `max-tokens` 明确）。但若 reasoning 规则已触发，也返回 reasoning（两者都触发时返回 TRUNCATION）。
-   实现：先算截断；若截断给出 MODEL_SIGNAL/CONFIG_DIAGNOSIS 直接返回；否则再算 reasoning。
-7. 去重：同一 group 在同一个"窗口状态指纹"下只应返回一次 MODEL_SIGNAL。实现：记录 `lastSignalFingerprint`（`groupKey + hits + 窗口最后一个样本 id`），相同指纹再次 `observe` 返回 `none`（reason `no-anomaly`）。这样避免每个新样本都刷信号。
+- `tests/modelsignal.test.ts`：V1 的 28 条（截断三分类处按 V0.3 更新）。
+- `tests/modelsignal-v03.test.ts`：有效基线 1–19、窗口缺失、过期、冻结/解冻、
+  异常样本不晋升、双轨隔离、截断三分类、非法配置、恢复证据（同组/新鲜/正常）、有界性。
+- `tests/recovery-v03.test.ts`：真实 `checkLevel` → 真实 `StateMachine` 的恢复链路
+  （有/无 L0 信号、证据异常不恢复、快照持久化、L2 不注入 `l0SignalCleared`）。
 
-### 3.5 可用性
-
-- 构造函数里 `reasoningSignalAvailable` 恒为 `true`（算法本身可用），**运行时**由 `status()` 依据"已观测样本中存在 reasoning 字段的比例"反映：
-  - 若 `groups > 0` 且所有组的有 reasoning 样本数都是 0 → `reasoningSignalAvailable: false`，`reasoningSignalReason: 'NO_REASONING_FIELD'`
-  - 否则 `true`
-- 主代理会在 status 里展示这个标志。**本机运行时预期为 false**。
-
-## 4. 测试（`tests/modelsignal.test.ts`）
-
-`node:test`，纯内存，**至少 26 条**：
-
-1. 基准不足 20 → `insufficient-baseline`
-2. 基准 20 条但全无 reasoning 字段 → `no-reasoning-field`
-3. 基准 20 条、median=200（≥128）、窗口 5 条全是 200 → `within-band`
-4. 基准 20 条 median=200，窗口 5 条中 3 条为 0 → `MODEL_SIGNAL` `REASONING_LOW`
-5. 基准 median=200，窗口 5 条中 3 条为 50（<60=30%）→ `REASONING_LOW`
-6. 基准 median=200，窗口 5 条中 3 条为 700（>600=300%）→ `REASONING_HIGH`
-7. 基准 median=200，窗口 5 条中 2 低 2 高 → 无信号（**高低不凑数**）
-8. 基准 median=200，窗口 5 条中 3 条缺失 reasoning（undefined）→ 无信号（**缺失不算 0**）
-9. 基准 median=100（<128）→ 比例规则不开启，即使窗口 5 条全 0 也无信号
-10. 基准恰好 19 条 → `insufficient-baseline`
-11. 基准恰好 20 条 → 可判定
-12. 排除样本不进窗口：5 条低 reasoning 但都 `excludeReason:'cancelled'` → 无信号
-13. 短答排除：`excludeReason:'short-answer'` → 不计入基准也不计入窗口
-14. 截断规则：最近 10 条中 3 条 `finishReason:'max-tokens'` 且**无** explicitMaxTokens → `MODEL_SIGNAL` `TRUNCATION`
-15. 截断规则：3 条都有 `explicitMaxTokens` → `CONFIG_DIAGNOSIS`
-16. 截断规则：混合（2 条有 cap、1 条无）→ `MODEL_SIGNAL` `TRUNCATION`
-17. 截断规则：只有 2 条 → `within-band`
-18. 截断优先于 reasoning：两组规则同时满足 → 返回 TRUNCATION
-19. 去重：同一窗口连续 `observe` 同一批样本，第二次不重复发信号
-20. 去重失效：窗口变化后（新的第 5 条）可再次发信号（如果仍命中）
-21. 分组隔离：group A 触发不影响 group B 的判定
-22. 有界：喂 500 个样本到同一组 → `status().samples` ≤ 64
-23. 有界：喂 500 个不同 group → `status().groups` ≤ 128
-24. `status()` 在无 reasoning 数据时给出 `reasoningSignalAvailable:false` + `NO_REASONING_FIELD`
-25. `status()` 在有 reasoning 数据时给出 `reasoningSignalAvailable:true`
-26. `evaluate()` 幂等：同 group 连续调用 3 次返回相同判定且不改变 `status().samples`
-27. `contextBucketOf`：0→`0-8k`、1000→`0-8k`、9000→`8k-32k`、40000→`32k-128k`、200000→`128k+`、undefined→`unknown`
-28. `groupKeyOf` 稳定：同一输入两次相同；thinking 不同则不同
-
-## 5. 验收
-
-```
-node --test tests/modelsignal.test.ts     # 你的 28 条全绿
-pnpm run build
-pnpm run check     # 报错必须证明只来自别人正在改的文件
-```
-
-## 6. 汇报
-
-1. 文件清单 + 行数
-2. `node --test tests/modelsignal.test.ts` 真实输出
-3. `pnpm run check` 状态与归属
-4. 与规格取舍/偏差（尤其：reasoning 字段本机恒缺，你如何保证"算法真实现但不伪造信号"）
-5. 主代理接线要点（`observe()` 的调用时机、`status()` 要展示哪些字段）
+运行：`pnpm run check && pnpm test`。

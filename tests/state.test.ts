@@ -184,7 +184,10 @@ test('4. SUSPECT 连续两轮有效 L1 PASS 且 L0 异常已消失 → HEALTHY',
 
 test('5. SUSPECT 两轮 PASS 但 L0 异常未消失（l0SignalCleared=false）→ 不转移', async (t) => {
   const stateMachine = await machine(await tempDir(t))
-  stateMachine.recordRound(round(T0, { verdict: 'FAIL' }))
+  // V0.3：只有"有待清除 L0 信号"的 SUSPECT 才受 l0SignalCleared 约束。
+  // 先建立 HEALTHY，再让 L0 信号把路由推进 SUSPECT。
+  stateMachine.recordRound(round(T0))
+  stateMachine.recordModelSignal({ ...META_A, now: T0 + 500, trigger: 'TRUNCATION', groupKey: 'g-trunc' })
   const first = stateMachine.recordRound(round(T0 + 1000, { l0SignalCleared: false }))
   const second = stateMachine.recordRound(round(T0 + 2000, { l0SignalCleared: false }))
   assert.equal(first, undefined)

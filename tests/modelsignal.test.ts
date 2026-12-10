@@ -264,33 +264,46 @@ test('14. 最近 10 条中 3 条 max-tokens 且无 explicitMaxTokens → MODEL_S
   assert.equal(verdict.evidence.windowSize, 10)
 })
 
-test('15. 3 条截断都有 explicitMaxTokens → CONFIG_DIAGNOSIS', () => {
+test('15. 3 条截断都顶到显式输出上限（output ≥ maxTokens）→ CONFIG_DIAGNOSIS（V0.3 三分类）', () => {
   const detector = new ModelSignalDetector()
   for (let i = 0; i < 7; i += 1) {
     detector.observe(mkSample(`ok-${i}`, GROUP, 200, { finishReason: 'stop' }))
   }
   for (let i = 0; i < 3; i += 1) {
+    // V0.3：**只有 maxTokens 本身不足以证明配置是原因**；必须输出真的顶到了上限。
     detector.observe(
-      mkSample(`cut-${i}`, GROUP, 200, { finishReason: 'max-tokens', explicitMaxTokens: 512 }),
+      mkSample(`cut-${i}`, GROUP, 200, {
+        finishReason: 'max-tokens',
+        explicitMaxTokens: 512,
+        outputTokens: 512,
+      }),
     )
   }
   const verdict = asConfigDiagnosis(detector.evaluate(GROUP, NOW))
   assert.equal(verdict.trigger, 'TRUNCATION_WITH_EXPLICIT_CAP')
   assert.equal(verdict.evidence.truncationCount, 3)
   assert.equal(verdict.evidence.explicitCapCount, 3)
+  assert.equal(verdict.evidence.configCausedCount, 3)
 })
 
-test('16. 混合（2 条有 cap、1 条无）→ MODEL_SIGNAL / TRUNCATION', () => {
+test('16. 混合（2 条配置导致 + 1 条异常）→ 异常命中 1 < 3，不发信号（V0.3 三分类）', () => {
   const detector = new ModelSignalDetector()
-  for (let i = 0; i < 7; i += 1) {
+  for (let i = 0; i < 23; i += 1) {
     detector.observe(mkSample(`ok-${i}`, GROUP, 200, { finishReason: 'stop' }))
   }
-  detector.observe(mkSample('cut-0', GROUP, 200, { finishReason: 'max-tokens', explicitMaxTokens: 256 }))
-  detector.observe(mkSample('cut-1', GROUP, 200, { finishReason: 'max-tokens', explicitMaxTokens: 256 }))
+  detector.observe(
+    mkSample('cut-0', GROUP, 200, { finishReason: 'max-tokens', explicitMaxTokens: 256, outputTokens: 256 }),
+  )
+  detector.observe(
+    mkSample('cut-1', GROUP, 200, { finishReason: 'max-tokens', explicitMaxTokens: 256, outputTokens: 256 }),
+  )
   detector.observe(mkSample('cut-2', GROUP, 200, { finishReason: 'max-tokens' }))
-  const verdict = asSignal(detector.evaluate(GROUP, NOW))
-  assert.equal(verdict.trigger, 'TRUNCATION')
-  assert.equal(verdict.evidence.explicitCapCount, 2)
+  assert.deepEqual(detector.evaluate(GROUP, NOW), { kind: 'none', reason: 'within-band' })
+  const assessment = detector.assess(GROUP, NOW).truncation
+  assert.equal(assessment.class, 'INCONCLUSIVE')
+  assert.equal(assessment.configCausedCount, 2)
+  assert.equal(assessment.anomalousCount, 1)
+  assert.equal(assessment.attribution, 'mixed')
 })
 
 test('17. 只有 2 条截断 → within-band（截断规则不触发）', () => {

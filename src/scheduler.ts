@@ -112,6 +112,17 @@ export interface SchedulerDeps {
   /** 配置。 */
   config: SchedulerConfig
   now?: () => number
+  /**
+   * 恢复判定（V0.3）：从**真实调度入口**把 L0 信号的清除结论交给状态机。
+   *
+   * - 返回 `undefined`：该路由当前没有待清除的 L0 信号（例如只是因为 L1 失败进入
+   *   SUSPECT），状态机不得据此要求 `l0SignalCleared`。
+   * - 返回 `true` / `false`：本次 L1 轮次前后是否存在"同一路由、对应规则、可比分组
+   *   的新鲜 NORMAL 证据"。
+   *
+   * 只有这里显式返回 `true`，`SUSPECT → HEALTHY` 才有可能发生（见 statemachine）。
+   */
+  l0SignalClearedFor?: (input: { routeKey: string; now: number }) => boolean | undefined
 }
 
 /** 调度配置（`SchedulerConfig` 的字段全部来自用户显式声明或 profile）。 */
@@ -450,6 +461,11 @@ export async function checkLevel(input: {
       if (typeof stats.b === 'number' && Number.isFinite(stats.b)) transitionInput.b = stats.b
       if (typeof stats.c === 'number' && Number.isFinite(stats.c)) transitionInput.c = stats.c
       if (typeof stats.n === 'number' && Number.isFinite(stats.n)) transitionInput.n = stats.n
+    }
+    // 9. 恢复判定（V0.3）：L1 轮次从真实调度入口注入"L0 信号是否已被新鲜 NORMAL 清除"。
+    if (level === 1 && deps.l0SignalClearedFor !== undefined) {
+      const cleared = deps.l0SignalClearedFor({ routeKey, now })
+      if (cleared !== undefined) transitionInput.l0SignalCleared = cleared
     }
     const transition = deps.state.recordRound(transitionInput)
 

@@ -245,7 +245,7 @@ test('集成：status 暴露模型信号可用性，本机 reasoning 规则必�
   try {
     // 还没有任何样本时，只能报 awaiting-samples，不能声称可用或不可用。
     const fresh = booted.guard.statusText() as string
-    assert.match(fresh, /reasoning: awaiting-samples/)
+    assert.match(fresh, /usage: awaiting-samples/)
 
     // 喂一条真实形态的 attempt（无 reasoningTokens —— 本机适配器就是从不给）。
     emitSession(booted.fake, 'session-c', headerEvent(1, 1_000, 'opencode-go', 'deepseek-v4.1-flash', { reasoningEffort: 'high' }))
@@ -261,7 +261,9 @@ test('集成：status 暴露模型信号可用性，本机 reasoning 规则必�
     assert.equal(value.modelSignal?.reasoningSignalReason, 'NO_REASONING_FIELD')
     assert.equal(value.modelSignal?.truncationSignalAvailable, true)
     const status = booted.guard.statusText() as string
-    assert.match(status, /reasoning: unavailable（NO_REASONING_FIELD）/)
+    // V0.3：Usage 轨道单列；本机没有 reasoning 字段 → 明确报 NO_MEASUREMENT。
+    assert.match(status, /usage: unavailable（NO_MEASUREMENT）/)
+    assert.match(status, /proxy: unavailable（NO_MEASUREMENT）/)
   } finally {
     await booted.cleanup()
   }
