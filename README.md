@@ -5,9 +5,9 @@
 
 Passive, zero-extra-network quality monitoring for DeepSeek Harness — it catches silent model degradation from signals your agent already produces.
 
-[![version](https://img.shields.io/badge/version-0.2.0-blue.svg)](package.json)
+[![version](https://img.shields.io/badge/version-0.3.0-blue.svg)](package.json)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-315%20passing-brightgreen.svg)](#status--roadmap)
+[![tests](https://img.shields.io/badge/tests-358%20passing-brightgreen.svg)](#status--roadmap)
 [![node](https://img.shields.io/badge/node-%3E%3D24-informational.svg)](#install)
 [![CI](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml)
 
@@ -162,8 +162,16 @@ Everything lands under `storeDir`, append-only:
 | Step 7 — channel-audit advice after DEGRADED | ✅ local advice only; the channel-audit plugin does not exist on this host |
 | L0 model signal (spec §2.4) — reasoning ratio + truncation | ✅ implemented; the reasoning rule is honest about `NO_REASONING_FIELD` on this host |
 
-Test suite: `node --test` → **315 tests, 315 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
+Test suite: `node --test` → **358 tests, 358 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
 your own number; the badge above reports this run.
+
+V0.3 real-host acceptance — dual-route passive collection with complete thinking streams, a
+28,878-byte thinking-body privacy comparison with zero leakage, the 16/16 gate plus real-host
+high-risk `pwsh` interception, and one authorized real `/mqg check 1` (Go = 2 requests, official = 0;
+L1 PASS, `UNKNOWN → HEALTHY`, budget reserve/settle) — is recorded in
+[`CHANGELOG.md`](CHANGELOG.md) under `0.3.0`, together with the boundaries that were **not** verified
+on the real host (Phase 6B paired probes, real `reasoningTokens`, real `max-tokens` truncation,
+interactive hot reload).
 
 Acceptance status for all twelve required checks — including exactly which ones were verified on the
 real host, which are simulation-only, and which are blocked by missing host interfaces — is in

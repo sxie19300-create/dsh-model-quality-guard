@@ -4,7 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-10
+
+V0.3 rework of the passive signal, the recovery/state-machine wiring, token-audit completeness,
+per-route capability reporting, and the first real-host active-probe closure (L1).
 
 ### Added — V0.3 (L0 rework, proxy track, token audit)
 
@@ -41,6 +44,51 @@ All notable changes to this project are documented here. The format follows
 
 - `SUSPECT → HEALTHY` now distinguishes “L0 signal pending” from “L1-only failure”, and recovery
   streaks restart from the signal instead of reusing pre-signal passes.
+
+### Fixed
+
+- **Probe audit records are flushed immediately on completion.** `probe-round` and
+  `probe-outcome` were queued for the bounded drain loop but never woke it, so they could stay in
+  memory until the next `session/event` or plugin dispose (a crash in between would lose them).
+  Both enqueue points in `/mqg check` now call `scheduleDrain()`, and
+  `tests/probe-audit-drain.test.ts` asserts both records reach `audit.jsonl` without any later
+  session event, `/mqg status` call or dispose.
+
+### Verification — real host (V0.3.0)
+
+Verified on DSH `0.2.2-rc.5` in an isolated temporary profile (headless bundle; the desktop profile
+and the main worktree were never modified or reloaded):
+
+- **Passive collection on both routes** — `opencode-go` (openai-completions) and
+  `deepseek-account` (anthropic-messages), including at least one complete thinking stream per
+  route; the opt-in proxy track observed non-zero UTF-8 byte counts (`proxy=1, proxyZero=0`).
+- **Privacy** — 1,188 real thinking-body fragments / **28,878 bytes** compared against all MQG
+  surfaces (three JSONL files, both status surfaces): **0 leaked windows**. Proxy bytes never
+  entered the token audit or the budget ledger.
+- **Gate** — 16/16 assertions against the real `ToolExecutionPipeline`, plus real-host interception
+  of two dangerous `pwsh` calls (`SHELL_UNKNOWN_VERB`, `SHELL_RECURSIVE_DELETE`) with no side
+  effects.
+- **One authorized real `/mqg check 1`** — actual outbound **Go = 2, official = 0** (no retries, no
+  route fallback): L1 **PASS** (2/2), state `UNKNOWN → HEALTHY (L1_PASS_BASELINE)`, budget reserved
+  2 attempt slots and settled both with conservative `unknown` holds, and no thinking text appeared
+  in the three MQG JSONL files or the status output.
+- **Probe audit flush** — regression test proves `probe-round`/`probe-outcome` are durable without
+  any later session event (see Fixed).
+
+### Not verified on the real host (V0.3.0)
+
+- **Phase 6B — `/mqg check 2` paired confirmation (6 Go + 6 official) was not run.** There was no
+  effective same-name model pair (Go `deepseek-v4.1-flash` vs official `deepseek-flash` →
+  `MODEL_MISMATCH`; the candidate `deepseek-v4-pro` is not declared in the effective Go profile and
+  its account-side availability cannot be confirmed offline), the same-day routine budget was
+  already at 2/12 so an L2 reservation of 12 attempts would be denied, and no route was in
+  `SUSPECT` with a pending L2.
+- **Real `reasoningTokens`** — the current host adapters do not expose the field (29/29 real usage
+  records were `REASONING_ABSENT`); covered by synthetic tests only.
+- **Real `max-tokens` truncation** — no real attempt finished with `max-tokens` (only `stop` and
+  `tool-calls`); the truncation triage is covered by synthetic tests only.
+- **Interactive hot reload (HMR)** — the headless surface used for acceptance disables the HMR row
+  and has no interactive reload entry; left for a web-surface manual check.
 
 ## [0.2.0] — 2026-12-10
 

@@ -129,7 +129,7 @@ export const name = 'dsh-model-quality-guard'
 export const inject = ['commands', 'tools'] as const
 
 /** 打包版本（status 展示用）。 */
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 
 /** drain 每批处理的记录条数，批间 `setTimeout(0)` 让出事件循环。 */
 const DRAIN_BATCH = 32
