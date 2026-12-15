@@ -1,4 +1,4 @@
-# dsh-model-quality-guard（MQG v0.3.1）· 中文完整说明
+# dsh-model-quality-guard（MQG v0.3.2）· 中文完整说明
 
 DSH 原生 Cordis 插件：**被动观测模型质量信号 → 用合成探针做 Go/官方同题对照 → 确认降级后只对高危工具加门禁**。
 
@@ -115,6 +115,21 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
 | `reasoningProxyEnabled` | `false` | **V0.3 可选 Proxy 轨道**：只做有界 UTF-8 字节计数，绝不保存/缓存/哈希/外发思考正文 |
 | `debugForceDegradedProviders` | `[]` | **仅验收用**，把指定 provider 当 DEGRADED。只会让门禁更严，不会放宽 |
 
+### 2.6 有界保留与定时清理（V0.3.2）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `retentionDays` | `30` | telemetry 与非预算 audit 记录的最大保留天数（1–3650）；预算记录至少保留 40 天 |
+| `retentionIntervalMinutes` | `60` | 定时维护周期，分钟（1–10080）；启动时也会立即执行一次 |
+| `telemetryMaxBytes` | `8388608` | `telemetry.jsonl` 硬字节上限（8 MiB），超限时只保留最新后缀 |
+| `auditMaxBytes` | `8388608` | 非预算 audit 记录的软上限；预算记录优先保留 |
+
+保留规则：`telemetry.jsonl` 同时按年龄和大小裁剪；`audit.jsonl` 的非预算记录按年龄/大小裁剪，
+`budget-*` 记录至少保留 40 天并优先于软上限（预算正确性优先，极端情况下会报告 `overCap`）；
+`state.jsonl` 只保留 `meta`/`store`、每路由最新快照与仍需要的兜底转移，旧快照/转移不再累积。
+压缩 audit 后会原地 reload 账本快照，释放旧预留在内存中的占用。损坏或未换行文件会被跳过，不重写。
+最近一次维护结果在 `/mqg status` 的 `retention` 段（仅内存，不再追加一条日志记录）。
+
 ---
 
 ## 3. 命令与工具
@@ -177,7 +192,16 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
 - 单条记录 > 8 KiB 直接拒绝
 - **末尾半行**：忽略 + 报告 + 补 `\n` 使其单独成行 + 追加 `tail-repair` 记录（含 sha256 与字节数），修复后继续可追加
 - **中间损坏**：报告行号，并把受影响的状态/预算标为不可用；`flush()` 抛 `MQG_STATE_CORRUPT`、`reserve()` 返回 `LEDGER_CORRUPT` —— **绝不按空白状态继续**
-- 提供 `compactJsonl`（同锁 + 原子整文件替换，临时文件不成为第四个数据源）；**当前版本未自动调度清理**，30 天仅指能力基准有效期
+- 提供 `compactJsonl`（同锁 + 原子整文件替换，临时文件不成为第四个数据源）；V0.3.2 起由定时保留任务自动调用（见下）
+
+### 定时有界保留（V0.3.2）
+
+- 启动时立即执行一次，之后每 `retentionIntervalMinutes`（默认 60 分钟）执行一次；`enabled:false` 不启动。
+- `telemetry.jsonl`：默认 `retentionDays:30` + `telemetryMaxBytes:8 MiB` 双重上限，只保留最新后缀。
+- `audit.jsonl`：非预算记录按 30 天 / 8 MiB 软上限；`budget-*` 至少保留 40 天并优先保留。预算记录本身超过软上限时保持安全优先并报告 `overCap`（仍受 40 天保留期约束）。
+- `state.jsonl`：只保留 `meta`/`store`、每路由最新 `route-snapshot` 与没有快照路由的最新 `transition`；旧历史和 `tail-repair` 不再累积。
+- 压缩 audit 后在锁内 `BudgetLedger.reload()`，让内存中的旧预留快照同步缩小。
+- 损坏/未换行文件跳过重写；维护结果只进内存 status 的 `retention` 段，不向 audit 追加记录。
 
 ### 脱敏
 
@@ -279,6 +303,7 @@ L3 恢复需要官方 ≥10/12 且 `b ≤ 1`。
 src/types.ts            DSH 契约的本地结构副本 + 记录类型 + 配置
 src/redact.ts           HMAC-SHA256 伪名化
 src/state.ts            JsonlFile（串行+锁+半行修复）、Store、compactJsonl
+src/retention.ts        定时有界保留：年龄/容量裁剪、预算优先、state 最新快照
 src/observe.ts          纯计算采集器：usage、幂等、checks/verdict、模型信号接缝
 src/trajectory.ts       工具轨迹 + 四个规则族的六条循环信号 + 三类排除 + 两条可用性缺口
 src/pricing.ts          内置价目表与官方单价换算
@@ -303,7 +328,7 @@ src/index.ts            接线：生命周期、drain、命令、工具、status
 ```powershell
 pnpm run check   # 两份 tsconfig（src + tests）零错误
 pnpm run build
-pnpm run test    # 377 条
+pnpm run test    # 388 条
 ```
 
 覆盖：重复流式快照、缓存桶、不同 attempt、取消、缺字段、白名单脱敏、有界状态、
@@ -321,7 +346,7 @@ V0.3 另做了真实宿主验收：双路由（订阅 Go 路由 + 官方 account
 真实 `/mqg check 1`（Go=2/官方=0，L1 PASS，`UNKNOWN → HEALTHY`，预算预留与结算）。
 **未真机验收**：Phase 6B（`/mqg check 2` 配对闭环，因当日 routine 上限与双侧模型不匹配跳过）、
 真实 `reasoningTokens`、真实 `max-tokens` 截断、交互式热重载（HMR）。逐项边界见
-[CHANGELOG.md](CHANGELOG.md) 的 `0.3.0` 节；`0.3.1` 节记录后续正确性与性能修复（仅自动测试与本地微基准，未新增真机主动验收）。
+[CHANGELOG.md](CHANGELOG.md) 的 `0.3.0` 节；`0.3.1` 节记录正确性与性能修复，`0.3.2` 节记录自动有界保留（均仅自动测试与本地微基准，未新增真机主动验收）。
 
 安全与数据边界另见 [SECURITY.md](SECURITY.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 

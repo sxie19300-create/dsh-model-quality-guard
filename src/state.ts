@@ -529,6 +529,21 @@ export class Store {
   async appendAuditMany(records: readonly unknown[]): Promise<void> {
     await this.audit.appendMany(records)
   }
+
+  /**
+   * 保留压缩后校正 status 显示的文件记录数。
+   * JsonlFile.appended 是历史累计值，不能简单清零（可能已有并发追加）。
+   */
+  syncRetainedCounts(counts: Partial<Record<'telemetry' | 'audit' | 'state', number>>): void {
+    const files = { telemetry: this.telemetry, audit: this.audit, state: this.state } as const
+    for (const key of ['telemetry', 'audit', 'state'] as const) {
+      const total = counts[key]
+      if (typeof total !== 'number' || !Number.isFinite(total)) continue
+      const file = files[key]
+      const name = basename(file.file)
+      this.#baseline.set(name, Math.max(0, total - file.appended))
+    }
+  }
 }
 
 /** `compactJsonl()` 的结果。 */

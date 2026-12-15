@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-12-15
+
+Automatic bounded retention for the plugin's on-disk data and in-memory budget history. Validated with
+offline tests and local microbenchmarks; no new real-host active probe was run for this release.
+
+### Added
+
+- **Retention module (`src/retention.ts`).** `telemetry.jsonl` is capped by age and by byte size (newest
+  suffix); `audit.jsonl` caps non-budget records by age/size while retaining `budget-*` records for at least
+  40 days and giving them priority over the soft byte cap (reporting `overCap` when safety wins);
+  `state.jsonl` is compacted to `meta`/`store`, the latest snapshot per route, and only fallback transitions
+  still needed for replay. Corrupt or unfinished files are skipped, never rewritten.
+- **Scheduled maintenance.** Runs immediately after store load and then every
+  `retentionIntervalMinutes` (default 60); the timer is `unref`ed and cleared on `dispose`. The last
+  report is exposed in `/mqg status` under `retention` and is kept in memory only (it is not appended to
+  `audit.jsonl`, so maintenance itself cannot grow the logs).
+- **New configuration:** `retentionDays` (default 30, 1–3650), `retentionIntervalMinutes` (default 60,
+  1–10080), `telemetryMaxBytes` (default 8 MiB, 64 KiB–1 GiB), `auditMaxBytes` (default 8 MiB, soft cap
+  for non-budget audit records, 64 KiB–1 GiB). `cordis.patch.yml` documents all four.
+- **`BudgetLedger.reload()`**: after an audit rewrite, rebuild the in-memory reservation snapshot inside
+  the JsonlFile serialization chain/file lock, releasing old reservation history from memory. Store status
+  counts are re-synchronized after compaction.
+
+### Fixed
+
+- **Startup readiness race.** `#stateMachine` is published in the same synchronous block as Observer/
+  Trajectory creation, after startup retention and TTL work; status no longer reports `qualityReady` while
+  events are still being buffered during initial compaction.
+
+### Tests
+
+- `tests/retention.test.ts` adds 11 offline tests covering defaults/clamping, telemetry age/size caps,
+  audit budget priority and `overCap`, state replay compaction, 30-cycle bounded-growth stress, corrupt/
+  incomplete skip protection, ledger reload memory release, and QualityGuard startup/timer/dispose.
+- Full suite: **388 tests / 388 pass / 0 fail** (Node v24.20.0, Windows).
+- This release supersedes the 0.3.1 known-limit note about `compactJsonl` not being scheduled: retention
+  now runs automatically. Active `DEGRADED`/`RECOVERING` state snapshots are preserved; only historical
+  duplicates/records are pruned. Budget records can still exceed the audit soft cap when necessary for
+  accounting safety, but remain bounded by the 40-day minimum retention window.
+
 ## [0.3.1] — 2026-12-15
 
 Correctness, safety, and hot-path efficiency follow-up. All checks below were validated with

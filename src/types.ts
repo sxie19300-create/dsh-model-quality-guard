@@ -351,6 +351,17 @@ export interface MqgConfig {
    * 的 UTF-8 字节数；不保存正文、不缓存正文、不计算正文哈希、不输出正文。
    */
   reasoningProxyEnabled: boolean
+
+  /* ---- V0.3.2：有界保留与定时压缩 ---- */
+
+  /** telemetry / audit 记录的最大保留天数（默认 30）。 */
+  retentionDays: number
+  /** 维护定时器周期，分钟（默认 60；最小 1）。 */
+  retentionIntervalMinutes: number
+  /** telemetry.jsonl 的字节上限（默认 8 MiB，按最新记录保留）。 */
+  telemetryMaxBytes: number
+  /** audit.jsonl 的非预算记录软上限（默认 8 MiB）；预算记录安全优先。 */
+  auditMaxBytes: number
 }
 
 /** 命令返回体：不抛异常，统一用这个形状。 */

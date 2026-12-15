@@ -17,6 +17,11 @@
 
 import { resolveStoreDir, errorClassOf, Store } from './state.ts'
 import {
+  runRetention as runRetentionFiles,
+  type RetentionPolicy,
+  type RetentionReport,
+} from './retention.ts'
+import {
   BoundedRecordQueue,
   MAX_QUEUE_RECORDS,
   Observer,
@@ -129,7 +134,7 @@ export const name = 'dsh-model-quality-guard'
 export const inject = ['commands', 'tools'] as const
 
 /** 打包版本（status 展示用）。 */
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 
 /** drain 每批处理的记录条数，批间 `setTimeout(0)` 让出事件循环。 */
 const DRAIN_BATCH = 128
@@ -171,6 +176,11 @@ export const DEFAULT_CONFIG: MqgConfig = {
   officialPriceWindow: 'peak',
   // V0.3：Proxy 双轨采集默认关闭；开启只做有界 UTF-8 字节计数，绝不保留正文。
   reasoningProxyEnabled: false,
+  // V0.3.2：定时裁剪，保证长期运行的数据文件与账本内存快照有界。
+  retentionDays: 30,
+  retentionIntervalMinutes: 60,
+  telemetryMaxBytes: 8 * 1024 * 1024,
+  auditMaxBytes: 8 * 1024 * 1024,
 }
 
 /** 普通对象判定（配置来自 Cordis，形状不可信）。 */
@@ -258,6 +268,10 @@ export function resolveConfig(raw: unknown): MqgConfig {
     cnyPerUsd: readFloat(source.cnyPerUsd, 1, 30, d.cnyPerUsd),
     officialPriceWindow: source.officialPriceWindow === 'off-peak' ? 'off-peak' : d.officialPriceWindow,
     reasoningProxyEnabled: readBool(source.reasoningProxyEnabled, d.reasoningProxyEnabled),
+    retentionDays: readInt(source.retentionDays, 1, 3650, d.retentionDays),
+    retentionIntervalMinutes: readInt(source.retentionIntervalMinutes, 1, 10_080, d.retentionIntervalMinutes),
+    telemetryMaxBytes: readInt(source.telemetryMaxBytes, 64 * 1024, 1024 * 1024 * 1024, d.telemetryMaxBytes),
+    auditMaxBytes: readInt(source.auditMaxBytes, 64 * 1024, 1024 * 1024 * 1024, d.auditMaxBytes),
   }
 }
 
@@ -424,6 +438,15 @@ function isoTime(t: number): string {
  * 账本的 `l3MaxAttempts` 在配置里没有对应项（规格固定为 24），因此直接用默认值；
  * 其余九项一一对应。这样配置改了预算上限，账本判定会立刻跟着变。
  */
+/** 从插件配置派生保留策略。 */
+function retentionPolicyOf(config: MqgConfig): RetentionPolicy {
+  return {
+    retentionDays: config.retentionDays,
+    telemetryMaxBytes: config.telemetryMaxBytes,
+    auditMaxBytes: config.auditMaxBytes,
+  }
+}
+
 function budgetLimitsOf(config: MqgConfig): BudgetLimits {
   return {
     maxRoutineRequestsPerDay: config.maxRoutineRequestsPerDay,
@@ -494,6 +517,11 @@ export class QualityGuard {
    * 于是 status 可能显示 `telemetry.jsonl=0` 而实际写入还在路上。
    */
   #inFlight = 0
+  /** 定时保留维护。 */
+  #retentionTimer: ReturnType<typeof setInterval> | undefined
+  #retentionRunning = false
+  #retentionErrorClass: string | undefined
+  #lastRetention: RetentionReport | undefined
 
   constructor(config: MqgConfig) {
     this.#config = config
@@ -725,8 +753,11 @@ export class QualityGuard {
     } catch (error) {
       this.#qualityErrorClass = errorClassOf(error)
     }
-    this.#stateMachine = stateMachine
+    // 先挂 budget 供维护在 audit 压缩后 reload；stateMachine 延后到裁剪/TTL 完成、
+    // 与 Observer 创建同一同步块发布，避免 status 误报 qualityReady 后事件落入缓冲。
     this.#budget = budget
+    // 启动时立即裁剪一次历史（旧版本可能已积累大量记录）；之后由定时器周期性执行。
+    await this.runRetention(Date.now())
     // 30 天基线 / 48 小时待办过期此前只有实现、从未接线；启动加载完成后应用一次。
     if (!stateMachine.corrupt) {
       const now = Date.now()
@@ -734,7 +765,9 @@ export class QualityGuard {
       stateMachine.expirePendingL2(now)
     }
 
-    // 状态机/账本都就绪后才切到在线处理。
+    // 状态机/账本都就绪后才切到在线处理；这两步之间不能有 await。
+    this.#stateMachine = stateMachine
+    this.#budget = budget
     this.#observer = new Observer({
       pseudonymizer,
       emit: emitRecord,
@@ -760,6 +793,62 @@ export class QualityGuard {
       if (this.#disposed) void this.runDrain()
       else this.scheduleDrain()
     }
+    if (!this.#disposed) this.#startRetentionTimer()
+  }
+
+  /**
+   * 执行一次有界保留维护（启动时与定时器共用；公开给测试/运维显式触发）。
+   * 执行中再次调用会返回 undefined（不堆积并发维护）。
+   */
+  async runRetention(now: number = Date.now()): Promise<RetentionReport | undefined> {
+    const store = this.#store
+    if (this.#retentionRunning || store === undefined || !store.ready) return undefined
+    this.#retentionRunning = true
+    try {
+      const report = await runRetentionFiles(this.#storeDir, retentionPolicyOf(this.#config), now)
+      this.#lastRetention = report
+      const failures = [
+        report.files.telemetry.skipped,
+        report.files.audit.skipped,
+        report.files.state.skipped,
+      ].filter((value): value is string => typeof value === 'string' && value.startsWith('ERROR:'))
+      this.#retentionErrorClass = failures.length > 0 ? failures.join(',') : undefined
+      const counts: Partial<Record<'telemetry' | 'audit' | 'state', number>> = {}
+      if (report.files.telemetry.skipped === undefined) counts.telemetry = report.files.telemetry.after
+      if (report.files.audit.skipped === undefined) counts.audit = report.files.audit.after
+      if (report.files.state.skipped === undefined) counts.state = report.files.state.after
+      store.syncRetainedCounts(counts)
+      if (report.files.audit.changed && report.files.audit.skipped === undefined) {
+        const budget = this.#budget
+        if (budget !== undefined) {
+          try {
+            const reloaded = await budget.reload()
+            if (reloaded.corruptAt !== undefined) {
+              this.#qualityErrorClass = `LEDGER_CORRUPT@${String(reloaded.corruptAt)}`
+            }
+          } catch (error) {
+            this.#retentionErrorClass = errorClassOf(error)
+          }
+        }
+      }
+      return report
+    } catch (error) {
+      this.#retentionErrorClass = errorClassOf(error)
+      return undefined
+    } finally {
+      this.#retentionRunning = false
+    }
+  }
+
+  /** 启动周期维护定时器；卸载时清除。 */
+  #startRetentionTimer(): void {
+    if (this.#disposed || this.#retentionTimer !== undefined) return
+    const minutes = Math.min(10_080, Math.max(1, Math.trunc(this.#config.retentionIntervalMinutes)))
+    const timer = setInterval(() => {
+      void this.runRetention()
+    }, minutes * 60_000)
+    if (typeof timer.unref === 'function') timer.unref()
+    this.#retentionTimer = timer
   }
 
   /**
@@ -860,6 +949,10 @@ export class QualityGuard {
   /** 卸载：尽力冲刷剩余队列；不抛错。 */
   dispose(): void {
     this.#disposed = true
+    if (this.#retentionTimer !== undefined) {
+      clearInterval(this.#retentionTimer)
+      this.#retentionTimer = undefined
+    }
     if (this.#queue.size > 0 && this.#store !== undefined) {
       void this.runDrain()
     }
@@ -1406,6 +1499,26 @@ export class QualityGuard {
         `dropped=${this.#queue.dropped} preOpenDropped=${this.#bufferDropped} writeFailures=${this.#writeFailures}`,
     )
     lines.push(`observeError: ${this.#observeErrorClass ?? 'none'}`)
+    lines.push('retention:')
+    lines.push(
+      `  policy: days=${String(this.#config.retentionDays)} interval=${String(this.#config.retentionIntervalMinutes)}m ` +
+        `telemetryMax=${String(this.#config.telemetryMaxBytes)}B auditMax=${String(this.#config.auditMaxBytes)}B`,
+    )
+    lines.push(
+      `  timer: ${this.#retentionTimer === undefined ? 'inactive' : 'active'} running=${String(this.#retentionRunning)} ` +
+        `error=${this.#retentionErrorClass ?? 'none'}`,
+    )
+    if (this.#lastRetention === undefined) {
+      lines.push('  last: none')
+    } else {
+      const report = this.#lastRetention
+      const compact = (file: { before: number; after: number; skipped?: string; overCap?: boolean }): string =>
+        `${String(file.before)}->${String(file.after)}${file.skipped === undefined ? '' : `(skip:${file.skipped})`}${file.overCap === true ? '(overCap)' : ''}`
+      lines.push(
+        `  last: at=${isoTime(report.t)} changed=${String(report.changed)} ` +
+          `telemetry=${compact(report.files.telemetry)} audit=${compact(report.files.audit)} state=${compact(report.files.state)}`,
+      )
+    }
     // ---- Step 3：能力状态机与联合预算 ----
     lines.push(...this.#qualityLines())
     lines.push(`sessions: ${stats?.sessions ?? 0}（已淘汰 ${stats?.sessionEvictions ?? 0}）`)
@@ -1509,6 +1622,18 @@ export class QualityGuard {
         dropped: this.#queue.dropped,
         preOpenDropped: this.#bufferDropped,
         writeFailures: this.#writeFailures,
+      },
+      retention: {
+        policy: {
+          retentionDays: this.#config.retentionDays,
+          retentionIntervalMinutes: this.#config.retentionIntervalMinutes,
+          telemetryMaxBytes: this.#config.telemetryMaxBytes,
+          auditMaxBytes: this.#config.auditMaxBytes,
+        },
+        timerActive: this.#retentionTimer !== undefined,
+        running: this.#retentionRunning,
+        error: this.#retentionErrorClass ?? null,
+        last: this.#lastRetention ?? null,
       },
       sessions: {
         active: stats?.sessions ?? 0,

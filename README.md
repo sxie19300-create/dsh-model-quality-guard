@@ -5,9 +5,9 @@
 
 Passive, zero-extra-network quality monitoring for DeepSeek Harness — it catches silent model degradation from signals your agent already produces.
 
-[![version](https://img.shields.io/badge/version-0.3.1-blue.svg)](package.json)
+[![version](https://img.shields.io/badge/version-0.3.2-blue.svg)](package.json)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-377%20passing-brightgreen.svg)](#status--roadmap)
+[![tests](https://img.shields.io/badge/tests-388%20passing-brightgreen.svg)](#status--roadmap)
 [![node](https://img.shields.io/badge/node-%3E%3D24-informational.svg)](#install)
 [![CI](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml)
 
@@ -109,6 +109,10 @@ below and numeric values are clamped to their range.
 | `allowPaidFallback` | `false` | Allow falling back to paid official routes |
 | `unlockOperatorVerified` | `false` | Required for `/mqg unlock` to grant anything |
 | `reasoningProxyEnabled` | `false` | Opt-in proxy track: bounded UTF-8 byte counting of visible thinking text; never stores text |
+| `retentionDays` | `30` | Max age for telemetry and non-budget audit records (1–3650 days); budget records are kept for at least 40 days |
+| `retentionIntervalMinutes` | `60` | Periodic bounded-retention maintenance interval (1–10080 minutes) |
+| `telemetryMaxBytes` | `8388608` | Hard byte cap for `telemetry.jsonl`; the newest records are kept |
+| `auditMaxBytes` | `8388608` | Soft cap for non-budget audit records; budget-critical records take priority |
 | `officialInputUSDPerMTok` | `0` | `0` → use the built-in price table |
 | `officialOutputUSDPerMTok` | `0` | `0` → use the built-in price table |
 | `cnyPerUsd` | `7.2` | FX rate used only to convert the built-in CNY prices |
@@ -147,7 +151,16 @@ Everything lands under `storeDir`, append-only:
 | --- | --- |
 | `telemetry.jsonl` | Redacted `usage` records and `tool` records |
 | `audit.jsonl` | Error/abort attribution, loop signals, rule status, budget ledger |
-| `state.jsonl` | `hashKey` bootstrap meta, store version, capability state transitions |
+| `state.jsonl` | `hashKey` bootstrap meta, store version, latest capability snapshot per route (and fallback transitions) |
+
+Automatic bounded retention runs once at startup and then every `retentionIntervalMinutes`. `telemetry.jsonl`
+is age- and size-capped (newest suffix; default 30 days / 8 MiB). `audit.jsonl` keeps non-budget records for
+30 days within the 8 MiB soft cap, while `budget-*` records are retained for at least 40 days and take
+priority over the soft cap so budget safety is never weakened by log pruning. `state.jsonl` is compacted to
+`meta`/`store`, the latest snapshot per route and any fallback transition still needed for replay; old
+snapshots/transitions do not accumulate. After an audit rewrite the ledger reloads in place, releasing old
+reservation history from memory. Corrupt or unfinished files are skipped rather than rewritten. The last
+maintenance result is in `/mqg status` under `retention` (memory only; it is not appended as a new log record).
 
 ## Status & roadmap
 
@@ -162,7 +175,7 @@ Everything lands under `storeDir`, append-only:
 | Step 7 — channel-audit advice after DEGRADED | ✅ local advice only; the channel-audit plugin does not exist on this host |
 | L0 model signal (spec §2.4) — reasoning ratio + truncation | ✅ implemented; the reasoning rule is honest about `NO_REASONING_FIELD` on this host |
 
-Test suite: `node --test` → **377 tests, 377 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
+Test suite: `node --test` → **388 tests, 388 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
 your own number; the badge above reports this run.
 
 V0.3 real-host acceptance — dual-route passive collection with complete thinking streams, a
@@ -171,9 +184,9 @@ high-risk `pwsh` interception, and one authorized real `/mqg check 1` (Go = 2 re
 L1 PASS, `UNKNOWN → HEALTHY`, budget reserve/settle) — is recorded in
 [`CHANGELOG.md`](CHANGELOG.md) under `0.3.0`, together with the boundaries that were **not** verified
 on the real host (Phase 6B paired probes, real `reasoningTokens`, real `max-tokens` truncation,
-interactive hot reload). The `0.3.1` section lists the follow-up correctness and performance
-fixes; those were validated by automated tests and local microbenchmarks, not a new real-host
-active-probe run.
+interactive hot reload). The `0.3.1` section lists correctness and performance fixes; the
+`0.3.2` section adds automatic bounded retention. Both were validated by automated tests and local
+microbenchmarks, not a new real-host active-probe run.
 
 The current verification index — including which checks were verified on the real host in 0.3.0,
 which are simulation-only, and what remains unverified — is in [`ACCEPTANCE.md`](ACCEPTANCE.md).
