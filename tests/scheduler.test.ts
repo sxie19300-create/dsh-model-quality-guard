@@ -451,31 +451,39 @@ test('L2 NOT_CONFIRMED → recordRound 收到 verdict:INCONCLUSIVE（不置 conf
   assert.equal(recorded?.confirmed, undefined)
 })
 
-test('L3 recovery.met === true → recordRound 收到 recoveryMet:true', async () => {
+test('L3 recovery.met === true → recordRound 收到 recoveryMet:true 且 verdict:PASS', async () => {
   const rig = makeRig({ result: l3Result() })
   completedOf(await checkLevel({ deps: rig.deps, level: 3, confirmed: true, roundId: 'r-l3-recovery' }))
   const recorded = rig.calls.recordRound[0]
   assert.equal(recorded?.recoveryMet, true)
-  assert.equal(recorded?.verdict, 'INCONCLUSIVE')
+  assert.equal(recorded?.verdict, 'PASS', '状态机 DEGRADED → RECOVERING 要求 recoveryMet + PASS')
 })
 
 // ---------------------------------------------------------------------------
 // 16–17 / 19：异常、审计白名单、状态损坏
 // ---------------------------------------------------------------------------
 
-test('runProbeRound 抛错 → failed，且 budget.releaseRound 恰好被调用一次', async () => {
+test('runProbeRound 抛错（可能已发出）→ failed，且不释放 held 预算', async () => {
   const rig = makeRig({ runError: new TypeError('boom in probe') })
   const outcome = failedOf(await checkLevel({ deps: rig.deps, level: 1, roundId: 'r-throw' }))
   assert.equal(outcome.reason, 'INTERNAL')
   assert.equal(outcome.detail, 'TypeError')
-  assert.equal(rig.calls.releaseRound.length, 1)
-  assert.equal(rig.calls.releaseRound[0]?.roundId, 'r-throw')
-  assert.ok(rig.calls.releaseRound[0]?.reason.startsWith('INTERNAL'), rig.calls.releaseRound[0]?.reason)
+  assert.equal(rig.calls.releaseRound.length, 0, '网络阶段开始后不能证明未发出，必须保留 held')
   assert.equal(rig.calls.recordRound.length, 0)
   assert.equal(rig.calls.audits.length, 0)
 })
 
-test('budget.settle 抛错 → 同样 failed 且不外泄异常（releaseRound 一次）', async () => {
+test('buildRound 抛错（尚未进入网络阶段）→ 释放本轮 held', async () => {
+  const rig = makeRig()
+  rig.deps.buildRound = () => { throw new RangeError('bad round') }
+  const outcome = failedOf(await checkLevel({ deps: rig.deps, level: 1, roundId: 'r-build-throw' }))
+  assert.equal(outcome.detail, 'RangeError')
+  assert.equal(rig.calls.releaseRound.length, 1)
+  assert.equal(rig.calls.releaseRound[0]?.roundId, 'r-build-throw')
+  assert.ok(rig.calls.releaseRound[0]?.reason.startsWith('INTERNAL'), rig.calls.releaseRound[0]?.reason)
+})
+
+test('budget.settle 抛错 → failed，不外泄异常且不释放可能已发出的预算', async () => {
   const rig = makeRig()
   rig.deps.budget.settle = async () => {
     throw new RangeError('SECRET settle explosion')
@@ -484,7 +492,27 @@ test('budget.settle 抛错 → 同样 failed 且不外泄异常（releaseRound �
   assert.equal(outcome.reason, 'INTERNAL')
   assert.equal(outcome.detail, 'RangeError')
   assert.ok(!JSON.stringify(outcome).includes('SECRET'))
-  assert.equal(rig.calls.releaseRound.length, 1)
+  assert.equal(rig.calls.releaseRound.length, 0)
+})
+
+test('budget.settle 返回 ok:false → failed，且不提交状态/审计', async () => {
+  const rig = makeRig()
+  rig.deps.budget.settle = async () => ({ ok: false, reason: 'LEDGER_CORRUPT' })
+  const outcome = failedOf(await checkLevel({ deps: rig.deps, level: 1, roundId: 'r-settle-deny' }))
+  assert.equal(outcome.reason, 'INTERNAL')
+  assert.equal(rig.calls.recordRound.length, 0)
+  assert.equal(rig.calls.audits.length, 0)
+  assert.equal(rig.calls.releaseRound.length, 0)
+})
+
+test('state.flush 拒绝 → failed，且不提交审计/释放预算', async () => {
+  const rig = makeRig()
+  rig.deps.state.flush = async () => { throw new Error('disk full') }
+  const outcome = failedOf(await checkLevel({ deps: rig.deps, level: 1, roundId: 'r-flush-deny' }))
+  assert.equal(outcome.reason, 'INTERNAL')
+  assert.equal(rig.calls.audits.length, 0)
+  // 发完并结算后才进入 flush；这里只允许释放“未使用的槽位”，不能按 INTERNAL 释放。
+  assert.ok(rig.calls.releaseRound.every((call) => call.reason === 'UNUSED_ATTEMPTS_AFTER_ROUND'))
 })
 
 test('审计记录不含题面/答卷（result 里塞了 SECRET_PROMPT 也不出现）', async () => {

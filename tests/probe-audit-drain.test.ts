@@ -168,3 +168,34 @@ test('探针结束且无后续 session 事件时，probe-round 与 probe-outcome
     await rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
   }
 })
+test('未配置路由的 probe-skipped 不会滞留在内存：无后续事件也立即落盘', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mqg-probe-skip-'))
+  let instance: QualityGuard | undefined
+  try {
+    const llm = { stream() { throw new Error('must not be called') } }
+    const fake = fakeCtx(llm)
+    const config = resolveConfig({ enabled: true, storeDir: dir, activeAuditEnabled: true })
+    instance = new QualityGuard(config)
+    instance.attach(fake.ctx as never)
+    await ready(instance)
+    const command = fake.commands.find((definition) => definition.name === 'mqg')
+    assert.ok(command)
+    const auditPath = join(dir, 'audit.jsonl')
+    const auditBefore = parseRecords(await readOrEmpty(auditPath)).length
+    const result = command!.handler({ rawInput: 'check 1' })
+    assert.equal(result.kind, 'error')
+    let skipped: Record<string, any> | undefined
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+      const records = parseRecords(await readOrEmpty(auditPath)).slice(auditBefore)
+      skipped = records.find((record) => record.kind === 'probe-skipped' && record.reason === 'ROUTE_NOT_CONFIGURED')
+      if (skipped !== undefined) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    assert.ok(skipped !== undefined, 'probe-skipped 必须主动唤醒 drain 并落盘')
+    assert.match(String(skipped!.detail), /goProvider/u)
+  } finally {
+    instance?.dispose()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
+  }
+})

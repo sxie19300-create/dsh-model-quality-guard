@@ -5,9 +5,9 @@
 
 Passive, zero-extra-network quality monitoring for DeepSeek Harness — it catches silent model degradation from signals your agent already produces.
 
-[![version](https://img.shields.io/badge/version-0.3.0-blue.svg)](package.json)
+[![version](https://img.shields.io/badge/version-0.3.1-blue.svg)](package.json)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![tests](https://img.shields.io/badge/tests-358%20passing-brightgreen.svg)](#status--roadmap)
+[![tests](https://img.shields.io/badge/tests-377%20passing-brightgreen.svg)](#status--roadmap)
 [![node](https://img.shields.io/badge/node-%3E%3D24-informational.svg)](#install)
 [![CI](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/sxie19300-create/dsh-model-quality-guard/actions/workflows/ci.yml)
 
@@ -31,7 +31,7 @@ is degraded, a fail-closed gate can demand a one-shot human authorization before
 | --- | --- | --- |
 | 1 | Passive observation of attempt usage from `session/event`; redacted JSONL telemetry; `/mqg status` and the read-only `mqg_status` tool | `src/observe.ts`, `src/state.ts`, `src/redact.ts`, `src/index.ts` |
 | L0 | Model-quality signal: six-dimension grouping (route/thinking/context/phase + source/measurementVersion), four-class verdicts (`ANOMALOUS`/`NORMAL`/`INCONCLUSIVE`/`UNAVAILABLE`), truncation triage (configured cap / anomalous / unattributed), baseline promotion freeze, and dual usage/proxy tracks (proxy is opt-in, bounded UTF-8 counting only) | `src/modelsignal.ts`, `src/observe.ts` |
-| 2 | Coding tool trajectory: `tool/call` → `tool/result` pairing, family/mutating/args digest/target digest, `CALL_ABANDONED`, 4 loop rules + 3 exclusions + capability-gap reporting | `src/trajectory.ts` |
+| 2 | Coding tool trajectory: `tool/call` → `tool/result` pairing, family/mutating/args digest/target digest, `CALL_ABANDONED`, 6 loop signals in 4 rule families + 3 exclusions + capability-gap reporting | `src/trajectory.ts` |
 | 3 | Capability state machine (`UNKNOWN`/`HEALTHY`/`SUSPECT`/`DEGRADED`/`RECOVERING`) with replay from `state.jsonl`, and a joint budget ledger (reserve → execute → settle) in `audit.jsonl` | `src/statemachine.ts`, `src/ledger.ts` |
 | 4 | Degraded-only high-risk gate: fail-closed tool classification, one-shot authorization, denial identity the model can see | `src/gate.ts` |
 | 5 | Synthetic probe bank, deterministic scoring, exact McNemar paired statistics | `src/probe.ts`, `docs/PROBE-BANK.md` |
@@ -162,7 +162,7 @@ Everything lands under `storeDir`, append-only:
 | Step 7 — channel-audit advice after DEGRADED | ✅ local advice only; the channel-audit plugin does not exist on this host |
 | L0 model signal (spec §2.4) — reasoning ratio + truncation | ✅ implemented; the reasoning rule is honest about `NO_REASONING_FIELD` on this host |
 
-Test suite: `node --test` → **358 tests, 358 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
+Test suite: `node --test` → **377 tests, 377 pass, 0 fail** (Node v24.20.0, Windows). Re-run it to get
 your own number; the badge above reports this run.
 
 V0.3 real-host acceptance — dual-route passive collection with complete thinking streams, a
@@ -171,11 +171,12 @@ high-risk `pwsh` interception, and one authorized real `/mqg check 1` (Go = 2 re
 L1 PASS, `UNKNOWN → HEALTHY`, budget reserve/settle) — is recorded in
 [`CHANGELOG.md`](CHANGELOG.md) under `0.3.0`, together with the boundaries that were **not** verified
 on the real host (Phase 6B paired probes, real `reasoningTokens`, real `max-tokens` truncation,
-interactive hot reload).
+interactive hot reload). The `0.3.1` section lists the follow-up correctness and performance
+fixes; those were validated by automated tests and local microbenchmarks, not a new real-host
+active-probe run.
 
-Acceptance status for all twelve required checks — including exactly which ones were verified on the
-real host, which are simulation-only, and which are blocked by missing host interfaces — is in
-[`ACCEPTANCE.md`](ACCEPTANCE.md).
+The current verification index — including which checks were verified on the real host in 0.3.0,
+which are simulation-only, and what remains unverified — is in [`ACCEPTANCE.md`](ACCEPTANCE.md).
 
 ## Docs
 

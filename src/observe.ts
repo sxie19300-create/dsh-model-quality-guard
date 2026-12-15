@@ -435,7 +435,6 @@ export function mergeUsage(
 export class BoundedSet<T> {
   readonly #limit: number
   readonly #set = new Set<T>()
-  readonly #order: T[] = []
   #evicted = 0
 
   constructor(limit: number) {
@@ -451,13 +450,13 @@ export class BoundedSet<T> {
   add(value: T): void {
     if (this.#set.has(value)) return
     this.#set.add(value)
-    this.#order.push(value)
-    while (this.#order.length > this.#limit) {
-      const oldest = this.#order.shift()
-      if (oldest !== undefined) {
-        this.#set.delete(oldest)
-        this.#evicted += 1
-      }
+    // Set 的迭代顺序就是插入顺序：删除第一个元素即淘汰最旧，O(1)。
+    // 旧实现用数组 + shift()，seenSeq 满 4096 后每个事件都会搬移整段数组。
+    while (this.#set.size > this.#limit) {
+      const oldest = this.#set.values().next()
+      if (oldest.done === true) break
+      this.#set.delete(oldest.value)
+      this.#evicted += 1
     }
   }
 
@@ -1115,6 +1114,14 @@ export class Observer {
     const usage = merged.usage
     const interrupted = data.interrupted === true ? true : undefined
     const failure = readAttemptFailure(data)
+    // 隐私：结构化失败里的 requestId 是原始请求标识，必须先 HMAC 再进 UsageRecord。
+    const projectedFailure = failure === undefined ? undefined : {
+      code: failure.code,
+      ...(failure.status === undefined ? {} : { status: failure.status }),
+      ...(failure.requestId === undefined
+        ? {}
+        : { requestId: this.#deps.pseudonymizer.requestId(failure.requestId) }),
+    }
     // V0.3：以可信 Usage 为先（显式 0 有效），缺失且 Proxy 已开启时才本地计数；
     // 口径冲突的 attempt 不作为有效 Reasoning 样本。
     const reasoningSignal = precomputedSignal ?? this.#reasoningSignalOf(usage, data.stream, merged.conflict)
@@ -1144,7 +1151,7 @@ export class Observer {
       ...(startedAt !== undefined ? { latencyMs: Math.max(0, time - startedAt) } : {}),
       retryIndex,
       ...(afterFailureCode !== undefined ? { afterFailureCode } : {}),
-      ...(failure !== undefined ? { failure } : {}),
+      ...(projectedFailure !== undefined ? { failure: projectedFailure } : {}),
     })
     state.attemptByTurn.set(turn, { step, seq })
     this.#trackRoute(route, record.t, record.verdict)
@@ -1258,7 +1265,7 @@ export class Observer {
     if (failure !== undefined) {
       record.errorClass = failure.code
       if (failure.status !== undefined) record.errorStatus = failure.status
-      if (failure.requestId !== undefined) record.requestId = failure.requestId
+      if (failure.requestId !== undefined) record.requestId = this.#deps.pseudonymizer.requestId(failure.requestId)
     }
     this.#deps.emit(record)
   }

@@ -406,3 +406,28 @@ test('12. 有界性：单组样本 ≤64、全局分组 ≤128；readyGroups 只
   assert.equal(ready.status(T0 + 3600_000).usage.readyGroups, 1)
   assert.equal(ready.status(T0 + 3600_000).proxy.readyGroups, 0)
 })
+test('9e. 截断：窗口未满（3/10）只能是 INCONCLUSIVE/window-incomplete，不发信号', () => {
+  const group: SampleGroupKey = { ...GROUP, routeKey: 'trunc-incomplete-window' }
+  const detector = new ModelSignalDetector()
+  for (let i = 0; i < 3; i += 1) detector.observe(usageSample(`cut-${String(i)}`, 200, { finishReason: 'max-tokens' }, group))
+  const verdict = detector.evaluate(group, T0 + 3600_000)
+  assert.equal(verdict.kind, 'none')
+  const assessment = detector.assess(group, T0 + 3600_000).truncation
+  assert.equal(assessment.class, 'INCONCLUSIVE')
+  assert.equal(assessment.reason, 'window-incomplete')
+  assert.equal(assessment.anomalousCount, 3)
+  for (let i = 0; i < 7; i += 1) detector.observe(usageSample(`ok-${String(i)}`, 200, { finishReason: 'stop' }, group))
+  const full = detector.evaluate(group, T0 + 3600_000)
+  assert.equal(full.kind, 'MODEL_SIGNAL')
+})
+
+test('9f. 截断异常窗口的全部命中样本都取消晋升资格（不只前 5 个 hitIds）', () => {
+  const group: SampleGroupKey = { ...GROUP, routeKey: 'trunc-freeze-all' }
+  const detector = new ModelSignalDetector()
+  for (let i = 0; i < 10; i += 1) detector.observe(usageSample(`cut-${String(i)}`, 200, { finishReason: 'max-tokens' }, group))
+  for (let i = 0; i < 5; i += 1) detector.observe(usageSample(`after-${String(i)}`, 200, { finishReason: 'stop' }, group))
+  const assessment = detector.assess(group, T0 + 3600_000)
+  const usage = assessment.reasoning.find((item) => item.source === 'usage')
+  assert.ok(usage !== undefined)
+  assert.equal(usage.baselineSamples, 0, '10 条异常命中都不得进入健康基线')
+})

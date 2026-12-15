@@ -733,9 +733,76 @@ function hasInlineEvalFlag(verb: string, raw: string[]): boolean {
   const flags = INLINE_EVAL_FLAGS[verb]
   if (flags === undefined) return false
   for (const token of raw.slice(1)) {
-    if (flags.includes(token.toLowerCase())) return true
+    const lower = token.toLowerCase()
+    for (const flag of flags) {
+      if (lower === flag) return true
+      // --eval=... / --print=...
+      if (flag.startsWith('--') && lower.startsWith(`${flag}=`)) return true
+      // 粘连与组合短开关：node -e"..."、node -pe、node -ep、python -c"..."
+      // 对短开关采取 fail-closed：同前缀的未知单横线选项也按内联执行处理。
+      if (/^-[a-z]$/u.test(flag) && lower.startsWith(flag)) return true
+    }
   }
   return false
+}
+
+/** 位于子命令之前的全局选项（值选项会吃掉下一个 token）。 */
+function lowerOptionSet(values: readonly string[]): Set<string> {
+  return new Set(values.map((value) => value.toLowerCase()))
+}
+const GIT_GLOBAL_VALUE_OPTIONS = lowerOptionSet([
+  '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path',
+  '--super-prefix', '--attr-source',
+])
+const GIT_GLOBAL_FLAG_OPTIONS = lowerOptionSet([
+  '-p', '-P', '--paginate', '--no-pager', '--bare', '--no-replace-objects', '--literal-pathspecs',
+  '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs', '--no-optional-locks',
+  '--no-lazy-fetch', '-h', '--help', '--version', '--html-path', '--man-path', '--info-path',
+])
+const PKG_GLOBAL_VALUE_OPTIONS = lowerOptionSet([
+  '-C', '--prefix', '--dir', '--filter', '-F', '--loglevel', '--userconfig', '--globalconfig',
+  '--cache', '--registry', '--tag', '--access', '--otp', '--before', '--workspace', '--filter-prod', '--reporter',
+])
+const PKG_GLOBAL_FLAG_OPTIONS = lowerOptionSet([
+  '-s', '--silent', '--if-present', '--workspaces', '--global', '-g', '--offline', '--prefer-offline',
+  '--production', '--prod', '--dev', '--json', '--parseable', '--long', '-l', '--bail',
+  '--ignore-scripts', '--dry-run', '--yes', '-y',
+])
+
+/**
+ * 跳过子命令前的全局选项，返回从子命令开始的 token。
+ * 认不出的选项返回 ok:false：绝不能把带未知前缀选项的 git/npm 命令当成安全白名单。
+ */
+function commandOperandsAfterOptions(verb: string, raw: string[]): { ok: true; rest: string[] } | { ok: false; option: string } {
+  const isGit = verb === 'git'
+  const valueOptions = isGit ? GIT_GLOBAL_VALUE_OPTIONS : PKG_GLOBAL_VALUE_OPTIONS
+  const flagOptions = isGit ? GIT_GLOBAL_FLAG_OPTIONS : PKG_GLOBAL_FLAG_OPTIONS
+  let index = 1
+  while (index < raw.length) {
+    const token = raw[index] ?? ''
+    if (token.length === 0) { index += 1; continue }
+    if (!token.startsWith('-')) return { ok: true, rest: raw.slice(index) }
+    if (token === '--') return { ok: true, rest: raw.slice(index + 1) }
+    const lower = token.toLowerCase()
+    const equals = lower.indexOf('=')
+    if (equals > 0) {
+      const name = lower.slice(0, equals)
+      if (valueOptions.has(name) || flagOptions.has(name)) { index += 1; continue }
+      return { ok: false, option: token }
+    }
+    if (valueOptions.has(lower)) { index += 2; continue }
+    if (flagOptions.has(lower)) { index += 1; continue }
+    let attachedValue = false
+    for (const option of valueOptions) {
+      if (option.length === 2 && option.startsWith('-') && !option.startsWith('--') && lower.startsWith(option) && token.length > 2) {
+        attachedValue = true
+        break
+      }
+    }
+    if (attachedValue) { index += 1; continue }
+    return { ok: false, option: token }
+  }
+  return { ok: true, rest: [] }
 }
 
 function hasUploadFlag(raw: string[]): boolean {
@@ -847,10 +914,21 @@ function analyzeShellSegment(segment: string): SegmentRisk {
   let start = 0
   while (start < tokens.length - 1 && ELEVATION_VERBS.has(normalizeWord(tokens[start] ?? ''))) start += 1
   const verb = normalizeWord(tokens[start] ?? '')
-  const second = normalizeWord(tokens[start + 1] ?? '')
-  const third = normalizeWord(tokens[start + 2] ?? '')
   const raw = tokens.slice(start)
   const elevated = start > 0
+  let operands = tokens.slice(start + 1)
+  if (verb === 'git' || PUBLISH_VERBS.has(verb)) {
+    const parsed = commandOperandsAfterOptions(verb, raw)
+    if (!parsed.ok) {
+      if (hasInlineEvalFlag(verb, raw)) {
+        return { level: 'high', category: 'SHELL_DANGEROUS', code: 'SHELL_INLINE_EVAL', verb, second: '' }
+      }
+      return { level: 'high', category: 'SHELL_DANGEROUS', code: 'SHELL_UNPARSEABLE_OPTION', verb, second: '' }
+    }
+    operands = parsed.rest
+  }
+  const second = normalizeWord(operands[0] ?? '')
+  const third = normalizeWord(operands[1] ?? '')
 
   const dangerous = (category: RiskCategory, code: string): SegmentRisk => ({ level: 'high', category, code, verb, second })
   const safe = (code: string): SegmentRisk => ({ level: 'safe', code, verb, second })
@@ -1667,6 +1745,9 @@ function nowOf(deps: GateDecisionDeps): number {
  */
 export function createGatePreExecuteHandler(deps: GateDecisionDeps) {
   return async function gatePreExecute(exec: GateToolExecution): Promise<PreToolDecisionLike> {
+    // 没有任何降级路由时门禁完全不介入：不分类参数、不做 HMAC、不解析路由。
+    const active = safeCall(deps.activation)
+    if (active === undefined || !active.anyDegraded) return { kind: 'allow' }
     const evaluation = evaluateExecution(deps, exec)
     const { decision, verdict, route, identity } = evaluation
     if (decision.gate === 'inactive' || decision.gate === 'allow') return { kind: 'allow' }
@@ -1705,6 +1786,9 @@ export function createGatePreExecuteHandler(deps: GateDecisionDeps) {
  */
 export function createGateGuard(deps: GateDecisionDeps) {
   return function gateFinalGuard(exec: GateToolExecution): ToolGuardDenialLike | undefined {
+    // 正常状态下的快速退出：guard 在每个工具调用上都会执行，不能先做昂贵分类。
+    const active = safeCall(deps.activation)
+    if (active === undefined || !active.anyDegraded) return undefined
     const evaluation = evaluateExecution(deps, exec)
     const { decision, verdict, route, identity } = evaluation
     if (decision.gate === 'inactive' || decision.gate === 'allow') return undefined

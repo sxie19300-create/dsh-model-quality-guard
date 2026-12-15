@@ -1,4 +1,4 @@
-# dsh-model-quality-guard（MQG V1）· 中文完整说明
+# dsh-model-quality-guard（MQG v0.3.1）· 中文完整说明
 
 DSH 原生 Cordis 插件：**被动观测模型质量信号 → 用合成探针做 Go/官方同题对照 → 确认降级后只对高危工具加门禁**。
 
@@ -177,7 +177,7 @@ Go（订阅制）通道的单价也内置了（以 `deepseek-v4.1-flash` 为例�
 - 单条记录 > 8 KiB 直接拒绝
 - **末尾半行**：忽略 + 报告 + 补 `\n` 使其单独成行 + 追加 `tail-repair` 记录（含 sha256 与字节数），修复后继续可追加
 - **中间损坏**：报告行号，并把受影响的状态/预算标为不可用；`flush()` 抛 `MQG_STATE_CORRUPT`、`reserve()` 返回 `LEDGER_CORRUPT` —— **绝不按空白状态继续**
-- 30 天清理用 `compactJsonl`（同锁 + 原子整文件替换），临时文件不成为第四个数据源
+- 提供 `compactJsonl`（同锁 + 原子整文件替换，临时文件不成为第四个数据源）；**当前版本未自动调度清理**，30 天仅指能力基准有效期
 
 ### 脱敏
 
@@ -280,7 +280,8 @@ src/types.ts            DSH 契约的本地结构副本 + 记录类型 + 配置
 src/redact.ts           HMAC-SHA256 伪名化
 src/state.ts            JsonlFile（串行+锁+半行修复）、Store、compactJsonl
 src/observe.ts          纯计算采集器：usage、幂等、checks/verdict、模型信号接缝
-src/trajectory.ts       工具轨迹 + 四条循环规则 + 三类排除 + 两条可用性缺口
+src/trajectory.ts       工具轨迹 + 四个规则族的六条循环信号 + 三类排除 + 两条可用性缺口
+src/pricing.ts          内置价目表与官方单价换算
 src/modelsignal.ts      L0 模型信号（reasoning 比例 + 截断）
 src/statemachine.ts     能力状态机 + 重放 + 30 天到期 + 待办过期
 src/ledger.ts           联合预算账本（reserve→execute→settle）
@@ -302,11 +303,11 @@ src/index.ts            接线：生命周期、drain、命令、工具、status
 ```powershell
 pnpm run check   # 两份 tsconfig（src + tests）零错误
 pnpm run build
-pnpm run test    # 358 条
+pnpm run test    # 377 条
 ```
 
 覆盖：重复流式快照、缓存桶、不同 attempt、取消、缺字段、白名单脱敏、有界状态、
-半行修复、并发追加、四条循环规则、三类排除、状态机全部转移与损坏、预算每个拒绝原因
+半行修复、并发追加、四个规则族的六条循环信号、三类排除、状态机全部转移与损坏、预算每个拒绝原因
 与并发不超支、门禁四类分类与脱敏、一次性授权原子性、六类题库可复现与评分、精确 p 值
 边界、调度判定顺序、真实通道只读字段约束、渠道审计四类字段约束。
 
@@ -320,7 +321,7 @@ V0.3 另做了真实宿主验收：双路由（订阅 Go 路由 + 官方 account
 真实 `/mqg check 1`（Go=2/官方=0，L1 PASS，`UNKNOWN → HEALTHY`，预算预留与结算）。
 **未真机验收**：Phase 6B（`/mqg check 2` 配对闭环，因当日 routine 上限与双侧模型不匹配跳过）、
 真实 `reasoningTokens`、真实 `max-tokens` 截断、交互式热重载（HMR）。逐项边界见
-[CHANGELOG.md](CHANGELOG.md) 的 `0.3.0` 节。
+[CHANGELOG.md](CHANGELOG.md) 的 `0.3.0` 节；`0.3.1` 节记录后续正确性与性能修复（仅自动测试与本地微基准，未新增真机主动验收）。
 
 安全与数据边界另见 [SECURITY.md](SECURITY.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 

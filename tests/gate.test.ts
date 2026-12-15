@@ -582,3 +582,32 @@ test('57. info.code 分别为 MQG_DEGRADED_HIGH_RISK / MQG_ROUTE_UNRESOLVED', ()
   const unresolved = denialReason({ verdict, denial: { ...denial, unresolved: true }, gate: 'deny-unresolved' })
   assert.equal(unresolved.info.code, 'MQG_ROUTE_UNRESOLVED')
 })
+
+test('58. shell 全局选项/粘连内联开关不能把高危命令绕过成 safe', () => {
+  const highCases: Array<[string, string]> = [
+    ['git -C . push origin main', 'SHELL_EXTERNAL_PUSH'],
+    ['git --no-pager push origin main', 'SHELL_EXTERNAL_PUSH'],
+    ['git -c user.name=x push origin main', 'SHELL_EXTERNAL_PUSH'],
+    ['git -C . clean -fdx', 'SHELL_GIT_CLEAN'],
+    ['git -C . reset --hard HEAD~1', 'SHELL_GIT_RESET_HARD'],
+    ['git -C . remote add evil https://example.invalid/x.git', 'SHELL_GIT_REMOTE_ADD'],
+    ['npm --silent publish', 'SHELL_PUBLISH'],
+    ['pnpm --dir . publish', 'SHELL_PUBLISH'],
+    ['npm -C . publish', 'SHELL_PUBLISH'],
+    ['node -e"console.log(1)"', 'SHELL_INLINE_EVAL'],
+    ['node -pe "1+1"', 'SHELL_INLINE_EVAL'],
+    ['node -ep "1+1"', 'SHELL_INLINE_EVAL'],
+    ['python -c"import os"', 'SHELL_INLINE_EVAL'],
+    ['bun -e"console.log(1)"', 'SHELL_INLINE_EVAL'],
+    ['deno eval "console.log(1)"', 'SHELL_DYNAMIC_UNPARSEABLE'],
+  ]
+  for (const [command, code] of highCases) {
+    const verdict = classifyTool('pwsh', { command })
+    assert.equal(verdict.level, 'high', command)
+    assert.equal(verdict.code, code, command)
+  }
+  for (const command of ['git -C . status', 'git --no-pager log --oneline', 'npm --silent test', 'pnpm --dir . test', 'node script.js']) {
+    const verdict = classifyTool('pwsh', { command })
+    assert.equal(verdict.level, 'safe', command)
+  }
+})

@@ -380,10 +380,10 @@ export class StateMachine {
    * - 兜底：若某路由只有转移记录却没有快照（手写或半写文件），用最后一次转移的 `to`
    *   合成最小快照，**绝不**把该路由当 UNKNOWN 继续。
    */
-  async load(): Promise<StateMachineLoadResult> {
-    const opened = await this.#file.open()
+  async load(options: { fileAlreadyOpened?: boolean } = {}): Promise<StateMachineLoadResult> {
+    const opened = options.fileAlreadyOpened === true ? undefined : await this.#file.open()
     const read = await this.#file.readAll()
-    const corruptAt = read.corruptAt ?? opened.corruptAt
+    const corruptAt = read.corruptAt ?? opened?.corruptAt
     this.#corrupt = corruptAt !== undefined
     this.#corruptAt = corruptAt
     this.#routes.clear()
@@ -427,7 +427,7 @@ export class StateMachine {
       })
     }
     this.#transitions = transitions
-    const result: StateMachineLoadResult = { routes: this.#routes.size, repairs: opened.repairs.length }
+    const result: StateMachineLoadResult = { routes: this.#routes.size, repairs: opened?.repairs.length ?? 0 }
     if (corruptAt !== undefined) result.corruptAt = corruptAt
     return result
   }

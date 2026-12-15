@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-quality-guard",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Passive model-quality guard for DeepSeek Harness: zero-extra-request usage observation, synthesized paired probes, and a DEGRADED-only high-risk tool gate.",

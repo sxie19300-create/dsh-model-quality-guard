@@ -10,11 +10,11 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { apply } from '../src/index.ts'
+import { apply, QualityGuard, resolveConfig } from '../src/index.ts'
 import { messageEvent, headerEvent, usageStream } from './fixtures.ts'
 
 /** 一个能记录注册项的假 ctx。 */
@@ -308,6 +308,88 @@ test('集成：apply() 在没有任何配置时也能安全装载', async () => 
     apply(fake.ctx as never)
     assert.equal(fake.commands.length, 1)
   } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('集成：enabled:false 不注册采集/门禁监听，但 status 命令仍可用', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mqg-int-disabled-'))
+  const fake = fakeCtx()
+  const guard = new QualityGuard(resolveConfig({ enabled: false, storeDir: dir }))
+  try {
+    guard.attach(fake.ctx as never)
+    assert.equal((fake.listeners.get('session/event') ?? []).length, 0)
+    assert.equal((fake.listeners.get('tools/pre-execute') ?? []).length, 0)
+    assert.equal(fake.guards.length, 0)
+    assert.equal(fake.commands.length, 1)
+  } finally {
+    guard.dispose()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('集成：门禁内部异常 fail-closed 且下游 next() 的异常不会被重试', async () => {
+  const booted = await boot({ debugForceDegradedProviders: ['opencode-go'] })
+  try {
+    emitSession(booted.fake, 'session-gate-errors', headerEvent(1, 1_000, 'opencode-go', 'deepseek-v4.1-flash', { reasoningEffort: 'high' }))
+    emitSession(
+      booted.fake,
+      'session-gate-errors',
+      messageEvent(1, 1, { seq: 2, time: 1_200, stream: usageStream({ inputTokens: 100, outputTokens: 20 }) }),
+    )
+    await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    const listener = (booted.fake.listeners.get('tools/pre-execute') ?? [])[0] as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>
+    assert.ok(listener !== undefined)
+
+    // 1) MQG 自身分类抛错：必须抛给宿主（fail-closed），不能调用 next 放行。
+    const exploding = { get name(): string { throw new Error('MQG_INTERNAL_BOOM') }, arguments: {}, agent: {} }
+    let nextAfterError = 0
+    await assert.rejects(
+      () => listener(exploding, async () => { nextAfterError += 1; return { kind: 'allow' } }),
+      /MQG_INTERNAL_BOOM/u,
+    )
+    assert.equal(nextAfterError, 0)
+
+    // 2) 下游 next() 抛错：原样传播，且只能被调用一次。
+    let nextCalls = 0
+    const safeExec = { name: 'read', arguments: { file_path: '/tmp/x' }, agent: { session: { id: 'session-gate-errors' } } }
+    await assert.rejects(
+      () => listener(safeExec, async () => { nextCalls += 1; throw new Error('DOWNSTREAM_BOOM') }),
+      /DOWNSTREAM_BOOM/u,
+    )
+    assert.equal(nextCalls, 1)
+  } finally {
+    await booted.cleanup()
+  }
+})
+
+test('集成：attach 后立即 emit 再 dispose 仍落盘；dispose 后事件不再入队', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mqg-int-dispose-'))
+  const fake = fakeCtx()
+  const guard = new QualityGuard(resolveConfig({ enabled: true, storeDir: dir }))
+  try {
+    guard.attach(fake.ctx as never)
+    emitSession(fake, 'session-race', headerEvent(1, 1_000, 'synthetic', 'model', { reasoningEffort: 'high' }))
+    emitSession(fake, 'session-race', messageEvent(1, 1, { seq: 2, time: 1_200, usage: { inputTokens: 10, outputTokens: 2 } }))
+    guard.dispose()
+    const telemetryPath = join(dir, 'telemetry.jsonl')
+    let lines = 0
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      try {
+        const text = await readFile(telemetryPath, 'utf8')
+        lines = text.split('\n').filter((line) => line.trim().length > 0).length
+        if (lines > 0) break
+      } catch { /* store 可能尚未创建 */ }
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    }
+    assert.ok(lines >= 1, 'dispose 与 open 竞争时启动缓冲仍应落盘')
+    const pushedBefore = (guard.statusValue() as { queue?: { pushed?: number } }).queue?.pushed ?? 0
+    emitSession(fake, 'session-race', messageEvent(2, 1, { seq: 99, time: 2_000, usage: { inputTokens: 1, outputTokens: 1 } }))
+    await new Promise<void>((resolve) => setTimeout(resolve, 30))
+    const pushedAfter = (guard.statusValue() as { queue?: { pushed?: number } }).queue?.pushed ?? 0
+    assert.equal(pushedAfter, pushedBefore, 'dispose 后事件不得继续入队')
+  } finally {
+    guard.dispose()
     await rm(dir, { recursive: true, force: true, maxRetries: 5 })
   }
 })

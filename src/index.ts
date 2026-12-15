@@ -129,10 +129,10 @@ export const name = 'dsh-model-quality-guard'
 export const inject = ['commands', 'tools'] as const
 
 /** 打包版本（status 展示用）。 */
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
 
 /** drain 每批处理的记录条数，批间 `setTimeout(0)` 让出事件循环。 */
-const DRAIN_BATCH = 32
+const DRAIN_BATCH = 128
 
 /** 配置类型别名（规格要求 `export interface Config`，这里复用 types.ts 的 MqgConfig）。 */
 export type Config = MqgConfig
@@ -522,10 +522,6 @@ export class QualityGuard {
     this.#ctx = ctx
     // 授权账本按配置构造：默认 operatorVerified=false（本机身份不可验证）。
     this.#gate = new GateLedger({ operatorVerified: this.#config.unlockOperatorVerified })
-    ctx.on('session/event', (session: unknown, event: unknown) => {
-      this.onSessionEvent(session, event)
-    })
-    this.#attachGate(ctx)
     ctx.commands.register({
       name: 'mqg',
       description: 'DSH Model Quality Guard：查看路由状态、手动检测、授权一次高危操作',
@@ -546,6 +542,12 @@ export class QualityGuard {
     })
 
     if (!this.#config.enabled) return
+
+    // 文档约定 enabled:false 时“不采集、不注册门禁监听”；status 命令/工具仍可用。
+    ctx.on('session/event', (session: unknown, event: unknown) => {
+      this.onSessionEvent(session, event)
+    })
+    this.#attachGate(ctx)
 
     this.#store = new Store(this.#storeDir)
     // 失败不影响插件装载：open() 内部记 errorClass，status 报 storeReady:false。
@@ -582,21 +584,29 @@ export class QualityGuard {
     }
     const preExecute = createGatePreExecuteHandler(deps)
     ctx.on('tools/pre-execute', async (exec: unknown, next: () => Promise<unknown>) => {
+      // 正常（无 DEGRADED 路由）时完全不介入：跳过工作区解析、分类与所有 HMAC。
+      if (this.#degradedRouteKeys().length === 0) return await next()
+      let decision
       try {
         // 先按本次调用刷新工作区根（同步取，供分类器与同步 guard 共用）。
         this.#workspaceRoot = this.#resolveWorkspaceRoot(exec)
-        const decision = await preExecute(exec as GateToolExecution)
-        // 只表达"本插件是否拒绝"；其余一律交回瀑布链，绝不改写 DSH 自身决策。
-        if (decision.kind === 'deny') return decision
-        return await next()
+        decision = await preExecute(exec as GateToolExecution)
       } catch (error) {
-        // 门禁自身故障必须 fail-closed 而不是放行：抛给宿主由它按错误处理。
+        // 门禁自身故障必须 fail-closed：抛给宿主，绝不把自身错误当成放行。
         this.#observeErrorClass = errorClassOf(error)
-        return await next()
+        throw error
       }
+      // 只表达"本插件是否拒绝"；其余一律交回瀑布链，绝不改写 DSH 自身决策。
+      if (decision.kind === 'deny') return decision
+      // next() 在 try 之外：下游异常原样传播，不能被这里捕获后再次调用。
+      return await next()
     })
     if (typeof ctx.tools.guard === 'function') {
-      ctx.tools.guard(createGateGuard(deps))
+      const guard = createGateGuard(deps)
+      ctx.tools.guard((exec: unknown) => {
+        if (this.#degradedRouteKeys().length === 0) return undefined
+        return guard(exec as GateToolExecution)
+      })
       this.#guardRegistered = true
     }
   }
@@ -700,6 +710,31 @@ export class QualityGuard {
       if (record.kind === 'usage' || record.kind === 'tool') this.#queue.push({ target: 'telemetry', record })
       else this.#queue.push({ target: 'audit', record })
     }
+    // Step 3：状态机与预算账本先加载；此期间 #observer/#trajectory 仍为空，
+    // 新事件继续进入 #buffer，避免 onSample 在状态机缺失时不可逆地跳过状态转换。
+    // 必须复用 Store 里**已存在**的 JsonlFile 实例，否则会绕过同进程串行链。
+    const stateMachine = new StateMachine(store.state)
+    const budget = new BudgetLedger(store.audit, budgetLimitsOf(this.#config))
+    try {
+      // Store.open() 已逐个完成 open（修复/扫描/权限）；这里复用结果，不重复全量 open。
+      const stateLoad = await stateMachine.load({ fileAlreadyOpened: true })
+      const ledgerLoad = await budget.load({ fileAlreadyOpened: true })
+      // 中间损坏 → 状态/预算标为不可用；不得按空白状态继续（规格要求）。
+      if (stateLoad.corruptAt !== undefined) this.#qualityErrorClass = `STATE_CORRUPT@${String(stateLoad.corruptAt)}`
+      if (ledgerLoad.corruptAt !== undefined) this.#qualityErrorClass = `LEDGER_CORRUPT@${String(ledgerLoad.corruptAt)}`
+    } catch (error) {
+      this.#qualityErrorClass = errorClassOf(error)
+    }
+    this.#stateMachine = stateMachine
+    this.#budget = budget
+    // 30 天基线 / 48 小时待办过期此前只有实现、从未接线；启动加载完成后应用一次。
+    if (!stateMachine.corrupt) {
+      const now = Date.now()
+      stateMachine.expireBaselines(now)
+      stateMachine.expirePendingL2(now)
+    }
+
+    // 状态机/账本都就绪后才切到在线处理。
     this.#observer = new Observer({
       pseudonymizer,
       emit: emitRecord,
@@ -710,22 +745,6 @@ export class QualityGuard {
     })
     this.#trajectory = new Trajectory({ pseudonymizer, emit: emitRecord })
 
-    // Step 3：状态机与预算账本。必须复用 Store 里**已存在**的 JsonlFile 实例，
-    // 否则会绕过同进程串行链（只剩跨进程锁可用）。
-    const stateMachine = new StateMachine(store.state)
-    const budget = new BudgetLedger(store.audit, budgetLimitsOf(this.#config))
-    try {
-      const stateLoad = await stateMachine.load()
-      const ledgerLoad = await budget.load()
-      // 中间损坏 → 状态/预算标为不可用；不得按空白状态继续（规格要求）。
-      if (stateLoad.corruptAt !== undefined) this.#qualityErrorClass = `STATE_CORRUPT@${String(stateLoad.corruptAt)}`
-      if (ledgerLoad.corruptAt !== undefined) this.#qualityErrorClass = `LEDGER_CORRUPT@${String(ledgerLoad.corruptAt)}`
-    } catch (error) {
-      this.#qualityErrorClass = errorClassOf(error)
-    }
-    this.#stateMachine = stateMachine
-    this.#budget = budget
-
     const buffered = this.#buffer
     this.#buffer = []
     for (const item of buffered) {
@@ -735,7 +754,12 @@ export class QualityGuard {
       this.#observer.handle(item.sessionId, item.event, hint)
       this.#trajectory.handle(item.sessionId, item.event)
     }
-    if (this.#queue.size > 0) this.scheduleDrain()
+    if (this.#queue.size > 0) {
+      // dispose 可能在 open/load 期间发生；此时 scheduleDrain 会拒绝启动，
+      // 必须直接冲刷启动缓冲重放产生的记录，否则它们会永久留在内存。
+      if (this.#disposed) void this.runDrain()
+      else this.scheduleDrain()
+    }
   }
 
   /**
@@ -745,7 +769,7 @@ export class QualityGuard {
    * Observer（用量）与 Trajectory（工具轨迹）**并列**，两者都是同步纯计算。
    */
   onSessionEvent(session: unknown, event: unknown): void {
-    if (!this.#config.enabled) return
+    if (!this.#config.enabled || this.#disposed) return
     if (!isRecord(event) || typeof event.type !== 'string') return
     const envelope = event as unknown as SessionEvent
     try {
@@ -795,22 +819,35 @@ export class QualityGuard {
       for (;;) {
         const batch = this.#queue.drain(DRAIN_BATCH)
         if (batch.length === 0) break
+        const telemetry: unknown[] = []
+        const audit: unknown[] = []
+        for (const item of batch) {
+          if (item.target === 'telemetry') telemetry.push(item.record)
+          else audit.push(item.record)
+        }
         this.#inFlight += batch.length
         try {
-          for (const item of batch) {
+          // 每批每文件只取一次跨进程锁、只做一次 appendFile；旧的逐条路径会在
+          // 128 条记录上创建/删除 128 次锁文件并打开/关闭 128 次日志文件。
+          if (telemetry.length > 0) {
             try {
-              if (item.target === 'telemetry') await store.appendTelemetry(item.record)
-              else await store.appendAudit(item.record)
+              await store.appendTelemetryMany(telemetry)
             } catch (error) {
-              this.#writeFailures += 1
+              this.#writeFailures += telemetry.length
               this.#storeErrorClass = errorClassOf(error)
             }
-            this.#inFlight -= 1
           }
-        } catch (error) {
-          // 未预期异常：把本批剩余计数清零，避免 status 永远显示"写入中"。
-          this.#storeErrorClass = errorClassOf(error)
-          this.#inFlight = 0
+          if (audit.length > 0) {
+            try {
+              await store.appendAuditMany(audit)
+            } catch (error) {
+              this.#writeFailures += audit.length
+              this.#storeErrorClass = errorClassOf(error)
+            }
+          }
+        } finally {
+          // 无论某一组成功或失败，整批都已从队列取走；统一释放 inFlight 计数。
+          this.#inFlight -= batch.length
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 0))
       }
@@ -892,7 +929,14 @@ export class QualityGuard {
           detail: machine === undefined || budget === undefined ? 'store 未就绪' : 'llm 服务不可用',
         },
       })
+      this.scheduleDrain()
       return
+    }
+    // 长时间运行期间也在每次检查入口执行 TTL；过期只改内存并排队写盘，不是只读操作。
+    if (!machine.corrupt) {
+      const now = Date.now()
+      machine.expireBaselines(now)
+      machine.expirePendingL2(now)
     }
     const price = this.#officialPrice()
     const go = { provider: this.#config.goProvider, model: this.#config.goModel, reasoningEffort: this.#config.goReasoningEffort }
@@ -922,6 +966,7 @@ export class QualityGuard {
           detail: `缺少配置：${missing.join('、')}`,
         },
       })
+      this.scheduleDrain()
       return
     }
     const transport = createLlmProbeTransport({

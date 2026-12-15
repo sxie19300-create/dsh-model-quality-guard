@@ -23,7 +23,7 @@
  * 所有类型都定义在本文件内并导出：并行的 Step 2 任务占用着 `src/types.ts`。
  */
 
-import { parseJsonlText, type JsonlFile } from './state.ts'
+import { parseJsonlText, tailAnchorOf, type JsonlFile, type LockedFileAccess } from './state.ts'
 import type { ProbeRoundLevel } from './statemachine.ts'
 
 /** 预算上限（SPEC §四-5）。 */
@@ -309,16 +309,14 @@ function applySettlement(
   if (outputTokens !== undefined) attempt.outputTokens = outputTokens
 }
 
-/** 把账本记录重放成状态（唯一的状态来源）。 */
-function replayLedger(records: readonly unknown[]): LedgerSnapshot {
-  const snapshot: LedgerSnapshot = { reservations: new Map() }
-  for (const record of records) {
-    if (!isRecord(record)) continue
-    const kind = record.kind
+/** 把一条账本记录应用到快照（增量重放与全量重放共用同一套语义）。 */
+function applyLedgerRecord(snapshot: LedgerSnapshot, record: unknown): void {
+  if (!isRecord(record)) return
+  const kind = record.kind
     if (kind === 'budget-reserve') {
       const roundId = record.roundId
-      if (typeof roundId !== 'string' || roundId.length === 0) continue
-      if (snapshot.reservations.has(roundId)) continue
+      if (typeof roundId !== 'string' || roundId.length === 0) return
+      if (snapshot.reservations.has(roundId)) return
       const level = record.level === 2 ? 2 : record.level === 3 ? 3 : 1
       snapshot.reservations.set(roundId, {
         roundId,
@@ -329,14 +327,14 @@ function replayLedger(records: readonly unknown[]): LedgerSnapshot {
         worstCase: worstCaseFrom(record.worstCase),
         attempts: attemptsFrom(record.attempts),
       })
-      continue
+      return
     }
     if (kind === 'budget-settle') {
       const roundId = record.roundId
       const attemptId = record.attemptId
-      if (typeof roundId !== 'string' || typeof attemptId !== 'string') continue
+      if (typeof roundId !== 'string' || typeof attemptId !== 'string') return
       const reservation = snapshot.reservations.get(roundId)
-      if (reservation === undefined) continue
+      if (reservation === undefined) return
       const status = record.status
       const outcome: AttemptOutcome = status === 'not-sent' ? 'not-sent' : status === 'unknown' ? 'unknown' : 'sent'
       const actual = isRecord(record.actual) ? record.actual : {}
@@ -347,13 +345,13 @@ function replayLedger(records: readonly unknown[]): LedgerSnapshot {
         reservation.attempts.push(attempt)
       }
       applySettlement(attempt, outcome, actual)
-      continue
+      return
     }
     if (kind === 'budget-release') {
       const roundId = record.roundId
-      if (typeof roundId !== 'string') continue
+      if (typeof roundId !== 'string') return
       const reservation = snapshot.reservations.get(roundId)
-      if (reservation === undefined) continue
+      if (reservation === undefined) return
       // 只释放仍处于 held 的 attempt；unknown 不能释放（不可证明未发出）。
       for (const attempt of reservation.attempts) {
         if (attempt.status !== 'held') continue
@@ -361,7 +359,12 @@ function replayLedger(records: readonly unknown[]): LedgerSnapshot {
         attempt.officialCostUSD = 0
       }
     }
-  }
+}
+
+/** 把账本记录重放成状态（唯一的状态来源）。 */
+function replayLedger(records: readonly unknown[]): LedgerSnapshot {
+  const snapshot: LedgerSnapshot = { reservations: new Map() }
+  for (const record of records) applyLedgerRecord(snapshot, record)
   return snapshot
 }
 
@@ -442,6 +445,11 @@ export class BudgetLedger {
   #snapshot: LedgerSnapshot = { reservations: new Map() }
   #corrupt = false
   #corruptAt: number | undefined
+  /** 已应用到 #snapshot 的文件字节偏移，以及该位置之前至多 128 字节的锚点。 */
+  #offset = 0
+  #anchor: Buffer = Buffer.alloc(0)
+  /** 当前快照是否可从 #offset 继续增量读取（首次/尾部残片时回退全文）。 */
+  #hasSnapshot = false
 
   /**
    * @param file `audit.jsonl` 的 `JsonlFile` 实例（**不要**与状态机的 `state.jsonl` 共用）。
@@ -472,17 +480,75 @@ export class BudgetLedger {
     return this.#corruptAt
   }
 
-  /** 打开并重放 `audit.jsonl`（尾部半行修复沿用 Step 1，中间损坏 → 账本不可用）。 */
-  async load(): Promise<LedgerLoadResult> {
-    const opened = await this.#file.open()
-    const read = await this.#file.readAll()
-    const corruptAt = read.corruptAt ?? opened.corruptAt
+  /**
+   * 打开并重放 `audit.jsonl`（尾部半行修复沿用 Step 1，中间损坏 → 账本不可用）。
+   *
+   * `fileAlreadyOpened` 只给 Store 使用：Store.open() 刚完成了 open 的修复/扫描，
+   * 这里无需再做一次同样的全文件读取与解析。
+   */
+  async load(options: { fileAlreadyOpened?: boolean } = {}): Promise<LedgerLoadResult> {
+    const opened = options.fileAlreadyOpened === true ? undefined : await this.#file.open()
+    const text = await this.#file.runExclusive((access) => access.read())
+    const parsed = parseJsonlText(text)
+    const corruptAt = parsed.corruptAt ?? opened?.corruptAt
     this.#corrupt = corruptAt !== undefined
     this.#corruptAt = corruptAt
-    this.#snapshot = replayLedger(read.records)
-    const result: LedgerLoadResult = { reservations: this.#snapshot.reservations.size, repairs: opened.repairs.length }
+    this.#snapshot = replayLedger(parsed.records)
+    const bytes = Buffer.from(text, 'utf8')
+    this.#offset = bytes.length
+    this.#anchor = tailAnchorOf(bytes)
+    // 没有换行结尾的尾残片不被消费：下一次操作退回全文重读。
+    this.#hasSnapshot = corruptAt === undefined && (text.length === 0 || text.endsWith('\n'))
+    const result: LedgerLoadResult = { reservations: this.#snapshot.reservations.size, repairs: opened?.repairs.length ?? 0 }
     if (corruptAt !== undefined) result.corruptAt = corruptAt
     return result
+  }
+
+  /**
+   * 锁内把内存快照追到文件最新。
+   *
+   * 常规路径只读上次消费位置之后的完整行（通常 1 条记录），不再每轮 reserve/settle
+   * 都重读并重放整份 audit.jsonl；文件被截断/压缩/替换（尾部锚点不符）时自动退回
+   * 全文重放，因此跨实例/跨进程的正确性不依赖调用方先刷新缓存。
+   */
+  async #syncSnapshot(access: LockedFileAccess): Promise<{ ok: true } | { ok: false; corruptAt: number }> {
+    if (this.#hasSnapshot) {
+      const tail = await access.readFrom(this.#offset, this.#anchor)
+      if (!tail.reset) {
+        if (tail.text.length > 0) {
+          const parsed = parseJsonlText(tail.text)
+          if (parsed.corruptAt !== undefined) {
+            this.#corrupt = true
+            this.#corruptAt = parsed.corruptAt
+            return { ok: false, corruptAt: parsed.corruptAt }
+          }
+          for (const record of parsed.records) applyLedgerRecord(this.#snapshot, record)
+        }
+        this.#offset = tail.nextOffset
+        this.#anchor = tail.anchor
+        return { ok: true }
+      }
+    }
+    const text = await access.read()
+    const parsed = parseJsonlText(text)
+    if (parsed.corruptAt !== undefined) {
+      this.#corrupt = true
+      this.#corruptAt = parsed.corruptAt
+      return { ok: false, corruptAt: parsed.corruptAt }
+    }
+    this.#snapshot = replayLedger(parsed.records)
+    const bytes = Buffer.from(text, 'utf8')
+    this.#offset = bytes.length
+    this.#anchor = tailAnchorOf(bytes)
+    this.#hasSnapshot = text.length === 0 || text.endsWith('\n')
+    return { ok: true }
+  }
+
+  /** 记下本实例刚追加的字节，让下一次读取从它的末尾继续。 */
+  #rememberAppend(appended: Buffer): void {
+    if (!this.#hasSnapshot) return
+    this.#offset += appended.length
+    this.#anchor = tailAnchorOf(Buffer.concat([this.#anchor, appended]))
   }
 
   /**
@@ -503,22 +569,20 @@ export class BudgetLedger {
       return deny('LEDGER_CORRUPT', `audit.jsonl 存在中间损坏${this.#corruptAt === undefined ? '' : `（第 ${this.#corruptAt} 行）`}，预算判定已停用`)
     }
     return this.#file.runExclusive(async (access): Promise<ReserveResult> => {
-      const parsed = parseJsonlText(await access.read())
-      if (parsed.corruptAt !== undefined) {
-        this.#corrupt = true
-        this.#corruptAt = parsed.corruptAt
-        return deny('LEDGER_CORRUPT', `audit.jsonl 第 ${parsed.corruptAt} 行损坏，预算判定已停用`)
+      const synced = await this.#syncSnapshot(access)
+      if (!synced.ok) {
+        return deny('LEDGER_CORRUPT', `audit.jsonl 第 ${synced.corruptAt} 行损坏，预算判定已停用`)
       }
-      const snapshot = replayLedger(parsed.records)
-      this.#snapshot = snapshot
+      const snapshot = this.#snapshot
       if (snapshot.reservations.has(input.roundId)) {
         return deny('ALREADY_RESERVED', `roundId ${input.roundId} 已经预留过`)
       }
       const decision = this.#decide(snapshot, input)
       if (!decision.ok) return deny(decision.reason, decision.detail)
-      await access.append(decision.record)
-      snapshot.reservations.set(input.roundId, decision.reservation)
-      this.#snapshot = snapshot
+      // 先落盘，成功后才把同一记录应用到内存快照；失败时不会留下“内存已预留”的假象。
+      const appended = await access.append(decision.record)
+      applyLedgerRecord(snapshot, decision.record)
+      this.#rememberAppend(appended)
       return { ok: true, reservation: cloneReservation(decision.reservation) }
     })
   }
@@ -535,19 +599,16 @@ export class BudgetLedger {
       return { ok: false, reason: 'LEDGER_CORRUPT', detail: 'audit.jsonl 存在中间损坏，预算判定已停用' }
     }
     return this.#file.runExclusive(async (access): Promise<SettleResult> => {
-      const parsed = parseJsonlText(await access.read())
-      if (parsed.corruptAt !== undefined) {
-        this.#corrupt = true
-        this.#corruptAt = parsed.corruptAt
-        return { ok: false, reason: 'LEDGER_CORRUPT', detail: `audit.jsonl 第 ${parsed.corruptAt} 行损坏` }
+      const synced = await this.#syncSnapshot(access)
+      if (!synced.ok) {
+        return { ok: false, reason: 'LEDGER_CORRUPT', detail: `audit.jsonl 第 ${synced.corruptAt} 行损坏` }
       }
-      const snapshot = replayLedger(parsed.records)
-      this.#snapshot = snapshot
+      const snapshot = this.#snapshot
       const reservation = snapshot.reservations.get(input.roundId)
       if (reservation === undefined) {
         return { ok: false, reason: 'UNKNOWN_ROUND', detail: `roundId ${input.roundId} 没有预留记录` }
       }
-      let attempt = reservation.attempts.find((item) => item.attemptId === input.attemptId)
+      const attempt = reservation.attempts.find((item) => item.attemptId === input.attemptId)
       if (attempt !== undefined && attempt.status !== 'held') {
         // 已经结算/释放过：幂等返回，不再写记录。
         return {
@@ -560,15 +621,10 @@ export class BudgetLedger {
       }
       const keys = windowKeys(input.now, input.timeZoneOffsetMinutes)
       const windowShifted = keys.dayKey !== reservation.dayKey || keys.monthKey !== reservation.monthKey
-      if (attempt === undefined) {
-        attempt = { attemptId: input.attemptId, share: 0, status: 'held', officialCostUSD: 0 }
-        reservation.attempts.push(attempt)
-      }
       const actualField: Record<string, unknown> = {}
       if (input.actual.officialCostUSD !== undefined) actualField.officialCostUSD = input.actual.officialCostUSD
       if (input.actual.inputTokens !== undefined) actualField.inputTokens = input.actual.inputTokens
       if (input.actual.outputTokens !== undefined) actualField.outputTokens = input.actual.outputTokens
-      applySettlement(attempt, input.actual.status, actualField)
       const record: Record<string, unknown> = {
         kind: 'budget-settle',
         v: 1,
@@ -579,13 +635,17 @@ export class BudgetLedger {
         actual: actualField,
       }
       if (windowShifted) record.windowShifted = true
-      await access.append(record)
+      // 先落盘，再应用同一条记录；失败时内存快照不会被提前改写。
+      const appended = await access.append(record)
+      applyLedgerRecord(snapshot, record)
+      this.#rememberAppend(appended)
+      const updated = snapshot.reservations.get(input.roundId)
       return {
         ok: true,
         duplicate: false,
         windowShifted,
-        attemptStatus: attempt.status,
-        roundCommittedUSD: committedUSD(reservation),
+        attemptStatus: input.actual.status,
+        roundCommittedUSD: updated === undefined ? 0 : committedUSD(updated),
       }
     })
   }
@@ -598,32 +658,27 @@ export class BudgetLedger {
    */
   async releaseRound(input: { roundId: string; now: number; reason: string }): Promise<{ released: boolean; heldAttempts: number }> {
     return this.#file.runExclusive(async (access) => {
-      const parsed = parseJsonlText(await access.read())
-      if (parsed.corruptAt !== undefined) {
-        this.#corrupt = true
-        this.#corruptAt = parsed.corruptAt
-        return { released: false, heldAttempts: 0 }
-      }
-      const snapshot = replayLedger(parsed.records)
-      this.#snapshot = snapshot
+      const synced = await this.#syncSnapshot(access)
+      if (!synced.ok) return { released: false, heldAttempts: 0 }
+      const snapshot = this.#snapshot
       const reservation = snapshot.reservations.get(input.roundId)
       if (reservation === undefined) return { released: false, heldAttempts: 0 }
       let releasedAttempts = 0
       for (const attempt of reservation.attempts) {
-        if (attempt.status !== 'held') continue
-        attempt.status = 'released'
-        attempt.officialCostUSD = 0
-        releasedAttempts += 1
+        if (attempt.status === 'held') releasedAttempts += 1
       }
       if (releasedAttempts > 0) {
-        await access.append({
+        const record: Record<string, unknown> = {
           kind: 'budget-release',
           v: 1,
           t: input.now,
           roundId: input.roundId,
           reason: input.reason,
           releasedAttempts,
-        })
+        }
+        const appended = await access.append(record)
+        applyLedgerRecord(snapshot, record)
+        this.#rememberAppend(appended)
       }
       let heldAttempts = 0
       for (const attempt of reservation.attempts) {

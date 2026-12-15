@@ -589,3 +589,21 @@ test('22. status 集成：假 ctx 跑 apply，喂 2 条工具事件后 statusVal
     await rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
   }
 })
+test('23. 同一 seq 重复投递零记录：不会把已完成工具调用伪造成 CALL_ABANDONED', () => {
+  const records: Emitted[] = []
+  const trajectory = new Trajectory({
+    pseudonymizer: new Pseudonymizer(Buffer.alloc(32, 9)),
+    emit: (record) => { records.push(record) },
+  })
+  const session = 'synthetic-seq-replay'
+  const call = callEv(10, 1_000, 1, 1, 'call-seq-1', 'read', { file_path: 'C:/x.ts' })
+  const result = resultEv(11, 1_010, 1, 1, 'call-seq-1')
+  trajectory.handle(session, call)
+  trajectory.handle(session, result)
+  trajectory.handle(session, call)
+  trajectory.handle(session, ev(12, 1_020, 'turn/end', { turn: 1, reason: { kind: 'stop' } }))
+  assert.equal(records.filter((record) => record.kind === 'tool').length, 1)
+  assert.equal(records.some((record) => record.kind === 'tool' && record.errorClass === 'CALL_ABANDONED'), false)
+  assert.equal(trajectory.stats.toolCalls, 1)
+  assert.equal(trajectory.stats.abandoned, 0)
+})

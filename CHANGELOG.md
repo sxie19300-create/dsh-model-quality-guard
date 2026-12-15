@@ -4,6 +4,63 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-15
+
+Correctness, safety, and hot-path efficiency follow-up. All checks below were validated with
+offline tests and local microbenchmarks; no new real-host active probe was run for this release.
+
+### Fixed
+
+- **L3 recovery was unreachable.** Scheduler now passes `verdict: 'PASS'` with `recoveryMet: true`, so
+  `DEGRADED → RECOVERING → HEALTHY` works through the real `checkLevel` path instead of staying stuck.
+- **Budget safety on exceptions.** Only failures before network dispatch may release held slots.
+  Exceptions after dispatch starts keep held/unknown slots; successful rounds release unused slots.
+  A `settle()` result of `ok:false` now aborts state/audit submission, and state `flush()` is awaited.
+- **Gate fail-open fixed.** A gate classification error now propagates (fail-closed) and downstream
+  `next()` is outside the catch, so a downstream error is never retried by calling `next()` twice.
+- **Gate bypasses closed.** `git -C/-c/--git-dir/--no-pager` and `npm/pnpm/yarn/bun` global options are
+  resolved before classifying the subcommand; attached/combined inline-eval switches such as
+  `node -e"…"`, `node -pe`, `python -c"…"`, `bun -e"…"` are fail-closed.
+- **Raw provider request IDs leaked.** `requestId` from failed attempts and `turn/end` is HMAC-
+  pseudonymized before entering telemetry or audit records.
+- **Tail repair no longer bricks state/budget.** A fragment paired with its matching `tail-repair`
+  sha256 record is treated as repaired evidence, not mid-file corruption. A newline-terminated bad
+  last line is now reported as corruption; only an unfinished (no-newline) tail is ignored.
+- **Trajectory seq idempotency.** Repeated `seq` events produce no duplicate tool records or
+  fabricated `CALL_ABANDONED` entries.
+- **Model-signal correctness.** Truncation requires a full recent window before emitting
+  `ANOMALOUS`/`CONFIG_DIAGNOSIS`; all anomalous hits in the window lose baseline eligibility, not
+  just the first five IDs shown in evidence.
+- **Startup/dispose race.** Observer/Trajectory switch online only after state machine and budget
+  load; a `dispose()` during open flushes the buffered replay and stops accepting later events.
+- **TTL wiring.** 30-day baseline expiry and 48-hour pending-L2 expiry run at startup and at check
+  entry; expired baselines/pending items are no longer left indefinitely.
+- **Scheduler clock.** Each settlement uses the current clock; `windowShifted` is recorded in audit.
+
+### Changed / Performance
+
+- **Batched JSONL append.** `JsonlFile.appendMany` validates every record, then uses one file lock and
+  one `appendFile` per batch (drain batch 128). Local microbenchmark: 200 records take 1.14 ms batched
+  vs 213.8 ms one-by-one (median, 3 rounds, Windows/Node 24) — about **187×** faster.
+- **Incremental budget replay.** After a full load, `reserve`/`settle`/`releaseRound` read only bytes
+  appended since the last snapshot, anchored by a 128-byte prefix check; truncation/replacement falls
+  back to full replay. Store-open results are reused by the state machine and ledger.
+- **BoundedSet O(1) eviction** (Set insertion order) instead of shifting a 4096-element array per event.
+- **Zero-cost inactive gate.** With no DEGRADED route, pre-execute and guard skip workspace resolution,
+  classification and HMAC entirely. Local microbenchmark: ~0.00033 ms per inactive call with 1 MiB
+  arguments (the pre-fix review baseline measured ~2.31 ms per `evaluateExecution`).
+
+### Known limits (not claimed fixed)
+
+- `compactJsonl`/`quarantineJsonl` are utility functions, not automatically scheduled; telemetry needs
+  operator-managed retention and still grows until then. The 30-day value refers to baseline expiry.
+- Model-signal duplicate-id suppression is bounded to the current group ring (64 samples); ids evicted
+  from that ring can be re-absorbed on replay.
+- Mixed usage/proxy tracks currently share the latest four-dimension sample window; SPEC-L0 describes
+  filtering by comparability before window slicing, which would change the existing tested behavior.
+- No new real-host active probe, interactive hot reload, real reasoningTokens, or real max-tokens
+  verification was added in 0.3.1; those remain covered only by synthetic tests unless noted above.
+
 ## [0.3.0] — 2026-12-10
 
 V0.3 rework of the passive signal, the recovery/state-machine wiring, token-audit completeness,

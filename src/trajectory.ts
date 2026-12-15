@@ -15,7 +15,7 @@
  * 所有状态有界：全局 ≤ 512 会话，每会话循环窗口 ≤ 24 条，见下方常量。
  */
 
-import { BoundedSet, MAX_SESSIONS } from './observe.ts'
+import { BoundedSet, MAX_SEEN_SEQ, MAX_SESSIONS } from './observe.ts'
 import type { Pseudonymizer } from './redact.ts'
 import type {
   SessionEvent,
@@ -464,6 +464,8 @@ interface SessionState {
   /** 当前 turn（窗口按 turn 隔离）。 */
   turn: number
   pending: Map<string, PendingCall>
+  /** 与会话事件合同一致：同一 seq 的重复投递必须零记录。 */
+  seenSeq: BoundedSet<number>
   seenResults: BoundedSet<string>
   window: WindowEntry[]
   signalKeys: BoundedSet<string>
@@ -601,6 +603,12 @@ export class Trajectory {
     const raw = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : 'unknown'
     const sessionKey = this.#deps.pseudonymizer.session(raw)
     const state = this.#session(sessionKey, time)
+    // 与 Observer 共用同一份事件去重语义：重放/重投相同 seq 不重复计数或伪造轨迹。
+    const seq = numField(envelope, 'seq')
+    if (seq !== undefined) {
+      if (state.seenSeq.has(seq)) return
+      state.seenSeq.add(seq)
+    }
     if (type === 'tool/call') {
       this.#onCall(state, data, time)
       return
@@ -626,6 +634,7 @@ export class Trajectory {
       key,
       turn: 0,
       pending: new Map(),
+      seenSeq: new BoundedSet<number>(MAX_SEEN_SEQ),
       seenResults: new BoundedSet<string>(MAX_SEEN_RESULTS),
       window: [],
       signalKeys: new BoundedSet<string>(MAX_SIGNAL_KEYS),

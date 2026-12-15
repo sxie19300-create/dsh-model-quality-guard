@@ -293,11 +293,12 @@ test('15. JSONL 末尾半行修复：报告 repair，残片成损坏行，后续
     assert.equal(repair.bytes, Buffer.byteLength('{"b":2', 'utf8'))
     assert.equal(repair.previewLength, '{"b":2'.length)
     assert.match(repair.sha256, /^[0-9a-f]{64}$/u)
-    assert.equal(opened.corruptAt, 2)
+    // 残片与紧随其后的 tail-repair（sha256 匹配）是已修复证据，不是中间损坏。
+    assert.equal(opened.corruptAt, undefined)
 
     await jsonl.append({ kind: 'new', n: 3 })
     const all = await jsonl.readAll()
-    assert.equal(all.corruptAt, 2)
+    assert.equal(all.corruptAt, undefined)
     const parsed = all.records as Array<Record<string, unknown>>
     assert.equal(parsed.length, 3)
     assert.equal(parsed[0]?.a, 1)
